@@ -990,7 +990,9 @@ class PI05Policy(PreTrainedPolicy):
                 )
                 from safetensors.torch import load_file
 
-                original_state_dict = load_file(resolved_file)
+                # Load directly to target device to avoid a full CPU copy (reduces CPU memory peak)
+                load_device = config.device if config.device else "cpu"
+                original_state_dict = load_file(resolved_file, device=load_device)
                 print("✓ Loaded state dict from model.safetensors")
             except Exception as e:
                 print(f"Could not load state dict from remote files: {e}")
@@ -1019,6 +1021,7 @@ class PI05Policy(PreTrainedPolicy):
 
             # Load the remapped state dict into the model
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=strict)
+            del original_state_dict, fixed_state_dict, remapped_state_dict
 
             if missing_keys:
                 print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
