@@ -56,6 +56,7 @@ class ActionSelectKwargs(TypedDict, total=False):
     inference_delay: int | None
     prev_chunk_left_over: Tensor | None
     execution_horizon: int | None
+    guidance_scale: float | None
 
 
 def get_safe_dtype(target_dtype, device_type):
@@ -225,6 +226,13 @@ def compute_layer_complete(
     value_states = []
     gates = []
     for i, hidden_states in enumerate(inputs_embeds):
+        if hidden_states.dim() != 3:
+            logging.warning(
+                "compute_layer_complete: inputs_embeds[%d] ndim=%d shape=%s (expected 3D [B,seq,hidden])",
+                i,
+                hidden_states.dim(),
+                tuple(hidden_states.shape),
+            )
         layer = models[i].layers[layer_idx]
         hidden_states, gate = layer.input_layernorm(hidden_states, cond=adarms_cond[i])  # noqa: PLW2901
         gates.append(gate)
@@ -236,7 +244,25 @@ def compute_layer_complete(
         query_states.append(query_state)
         key_states.append(key_state)
         value_states.append(value_state)
-    # Concatenate and process attention
+    # Normalize to 4D (B, num_heads, seq, head_dim): some layer/configs may produce 5D
+    for i in range(len(query_states)):
+        q, k, v = query_states[i], key_states[i], value_states[i]
+        if q.dim() == 5 and q.size(1) == 1:
+            query_states[i] = q.squeeze(1)
+            key_states[i] = k.squeeze(1)
+            value_states[i] = v.squeeze(1)
+        elif q.dim() != 4:
+            logging.warning(
+                "compute_layer_complete: query_states[%d] ndim=%d shape=%s (expected 4D)",
+                i,
+                q.dim(),
+                tuple(q.shape),
+            )
+    if len(query_states) == 2 and query_states[0].dim() != query_states[1].dim():
+        raise RuntimeError(
+            f"query_states rank mismatch: prefix ndim={query_states[0].dim()} shape={query_states[0].shape}, "
+            f"suffix ndim={query_states[1].dim()} shape={query_states[1].shape}"
+        )
     query_states = torch.cat(query_states, dim=2)
     key_states = torch.cat(key_states, dim=2)
     value_states = torch.cat(value_states, dim=2)
@@ -722,7 +748,12 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         return embs, pad_masks, att_masks, adarms_cond
 
     def forward(self, images, img_masks, tokens, masks, actions, noise=None, time=None) -> Tensor:
-        """Do a full training forward pass and compute the loss."""
+        """Do a full training forward pass and compute the loss.
+
+        When cfg_enabled, duplicates the action chunk along the sequence (cond | uncond),
+        uses block-wise attention so uncond cannot attend to prefix or cond, runs one forward,
+        and supervises both outputs with the same target u_t.
+        """
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
 
@@ -743,12 +774,28 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             suffix_embs = suffix_embs.to(dtype=torch.bfloat16)
             prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
 
+        use_cfg = getattr(self.config, "cfg_enabled", False)
+        chunk_size = self.config.chunk_size
+        prefix_len = prefix_pad_masks.shape[1]
+
+        if use_cfg:
+            # Joint cond + uncond: duplicate suffix along sequence, block-wise mask
+            suffix_embs = torch.cat([suffix_embs, suffix_embs], dim=1)
+            suffix_pad_masks = torch.cat([suffix_pad_masks, suffix_pad_masks], dim=1)
+            # adarms_cond stays [B, expert_dim]; LayerNorm broadcasts over the 2*chunk_size sequence
+            suffix_att_masks = torch.cat([suffix_att_masks, suffix_att_masks], dim=1)
+
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
-
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
-        position_ids = torch.cumsum(pad_masks, dim=1) - 1
 
+        if use_cfg:
+            # Uncond block (second chunk) cannot attend to prefix or to cond block
+            uncond_start = prefix_len + chunk_size
+            att_2d_masks[:, uncond_start:, :prefix_len] = False
+            att_2d_masks[:, uncond_start:, prefix_len:uncond_start] = False
+
+        position_ids = torch.cumsum(pad_masks, dim=1) - 1
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
 
         def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
@@ -766,15 +813,23 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
         )
 
-        suffix_out = suffix_out[:, -self.config.chunk_size :]
         suffix_out = suffix_out.to(dtype=torch.float32)
 
         def action_out_proj_func(suffix_out):
             return self.action_out_proj(suffix_out)
 
-        v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
-
-        return F.mse_loss(u_t, v_t, reduction="none")
+        if use_cfg:
+            suffix_out_cond = suffix_out[:, :chunk_size]
+            suffix_out_uncond = suffix_out[:, chunk_size:]
+            v_cond = self._apply_checkpoint(action_out_proj_func, suffix_out_cond)
+            v_uncond = self._apply_checkpoint(action_out_proj_func, suffix_out_uncond)
+            loss_cond = F.mse_loss(u_t, v_cond, reduction="none")
+            loss_uncond = F.mse_loss(u_t, v_uncond, reduction="none")
+            return (loss_cond + loss_uncond) / 2.0
+        else:
+            suffix_out = suffix_out[:, -chunk_size:]
+            v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
+            return F.mse_loss(u_t, v_t, reduction="none")
 
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
@@ -819,6 +874,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         )
 
         dt = -1.0 / num_steps
+        guidance_scale = kwargs.get(
+            "guidance_scale", getattr(self.config, "cfg_guidance_scale", 1.0)
+        )
 
         x_t = noise
         for step in range(num_steps):
@@ -831,6 +889,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     past_key_values=past_key_values,
                     x_t=input_x_t,
                     timestep=current_timestep,
+                    guidance_scale=guidance_scale,
                 )
 
             if self._rtc_enabled():
@@ -862,15 +921,114 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         past_key_values,
         x_t,
         timestep,
+        guidance_scale: float = 1.0,
     ):
-        """Apply one denoising step of the noise `x_t` at a given timestep."""
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, timestep)
+        """Apply one denoising step of the noise `x_t` at a given timestep.
+
+        When cfg_enabled_inference and guidance_scale != 1.0, uses classifier-free guidance:
+        duplicates the action chunk, runs one forward with conditional and unconditional
+        (attention-masked) branches, then combines: v = v_uncond + scale * (v_cond - v_uncond).
+        """
+        use_cfg = (
+            getattr(self.config, "cfg_enabled_inference", False)
+            and guidance_scale != 1.0
+        )
+
+        if not use_cfg:
+            return self._denoise_step_single(
+                prefix_pad_masks=prefix_pad_masks,
+                past_key_values=past_key_values,
+                x_t=x_t,
+                timestep=timestep,
+            )
+
+        # CFG: duplicate action chunk along sequence dim, mask out condition for uncond branch
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
+            x_t, timestep
+        )
+        chunk_size = self.config.chunk_size
+        batch_size = prefix_pad_masks.shape[0]
+        prefix_len = prefix_pad_masks.shape[1]
+        device = x_t.device
+
+        # Duplicate suffix: [cond | uncond]
+        suffix_embs_cfg = torch.cat([suffix_embs, suffix_embs], dim=1)
+        suffix_pad_masks_cfg = torch.cat([suffix_pad_masks, suffix_pad_masks], dim=1)
+        # adarms_cond stays [B, expert_dim]; LayerNorm broadcasts over the 2*chunk_size sequence
+        adarms_cond_cfg = adarms_cond
+
+        # att_masks: two blocks, uncond cannot attend to cond
+        # [1, 0,...,0] + [1, 0,...,0] for chunk_size each
+        suffix_att_masks_cfg = torch.cat(
+            [
+                suffix_att_masks,
+                suffix_att_masks,
+            ],
+            dim=1,
+        )
+        suffix_len_cfg = 2 * chunk_size
+
+        # prefix_pad_2d: [B, suffix_len_cfg, prefix_len]
+        # cond block (rows 0:chunk_size): attend to prefix. uncond block: do NOT attend to prefix
+        prefix_pad_2d_masks = torch.ones(
+            batch_size, suffix_len_cfg, prefix_len, dtype=torch.bool, device=device
+        )
+        prefix_pad_2d_masks[:, chunk_size:, :] = False  # uncond block cannot attend to prefix
+
+        suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks_cfg, suffix_att_masks_cfg)
+        # Uncond block cannot attend to cond block
+        suffix_att_2d_masks = suffix_att_2d_masks.clone()
+        suffix_att_2d_masks[:, chunk_size:, :chunk_size] = False
+
+        full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
+        prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
+        position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks_cfg, dim=1) - 1
+
+        full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
+        self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
+
+        if (
+            self.paligemma_with_expert.gemma_expert.model.layers[0]
+            .self_attn.q_proj.weight.dtype
+            == torch.bfloat16
+        ):
+            suffix_embs_cfg = suffix_embs_cfg.to(dtype=torch.bfloat16)
+
+        outputs_embeds, _ = self.paligemma_with_expert.forward(
+            attention_mask=full_att_2d_masks_4d,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=[None, suffix_embs_cfg],
+            use_cache=False,
+            adarms_cond=[None, adarms_cond_cfg],
+        )
+
+        suffix_out = outputs_embeds[1]
+        suffix_out = suffix_out.to(dtype=torch.float32)
+        v_cond = self.action_out_proj(suffix_out[:, :chunk_size])
+        v_uncond = self.action_out_proj(suffix_out[:, chunk_size:])
+        v = v_uncond + guidance_scale * (v_cond - v_uncond)
+        return v
+
+    def _denoise_step_single(
+        self,
+        prefix_pad_masks,
+        past_key_values,
+        x_t,
+        timestep,
+    ):
+        """Single (non-CFG) denoise step."""
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
+            x_t, timestep
+        )
 
         suffix_len = suffix_pad_masks.shape[1]
         batch_size = prefix_pad_masks.shape[0]
         prefix_len = prefix_pad_masks.shape[1]
 
-        prefix_pad_2d_masks = prefix_pad_masks[:, None, :].expand(batch_size, suffix_len, prefix_len)
+        prefix_pad_2d_masks = prefix_pad_masks[:, None, :].expand(
+            batch_size, suffix_len, prefix_len
+        )
         suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
         full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
 

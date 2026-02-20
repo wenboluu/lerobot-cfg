@@ -81,6 +81,11 @@ class PI05Config(PreTrainedConfig):
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections
 
+    # Classifier-free guidance (CFG)
+    cfg_enabled: bool = False  # Enable CFG: train/infer with cond + uncond in one forward (attention mask)
+    cfg_guidance_scale: float = 1.5  # Inference: output = uncond + scale * (cond - uncond)
+    cfg_enabled_inference: bool = False  # Enable CFG during inference
+
     # Optimizer settings: see openpi `AdamW`
     optimizer_lr: float = 2.5e-5  # see openpi `CosineDecaySchedule: peak_lr`
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
