@@ -54,6 +54,29 @@ from lerobot.utils.utils import (
 )
 
 
+def _log_eval_summary(step: int, aggregated: dict, eval_info: dict) -> None:
+    """Log a short eval summary (no video paths or per-task dumps)."""
+    r = aggregated.get("avg_sum_reward")
+    s = aggregated.get("pc_success")
+    n = aggregated.get("n_episodes")
+    t = aggregated.get("eval_s")
+    logging.info(
+        "Eval step %s | avg_sum_reward=%.2f | success=%.1f%% | n_episodes=%s | eval_s=%.1fs",
+        step,
+        r if r is not None else float("nan"),
+        s if s is not None else float("nan"),
+        n if n is not None else "?",
+        t if t is not None else float("nan"),
+    )
+    # One line per task group with key metrics only
+    if "per_group" in eval_info:
+        for group_name, group_agg in eval_info["per_group"].items():
+            if isinstance(group_agg, dict):
+                g_s = group_agg.get("pc_success")
+                g_r = group_agg.get("avg_sum_reward")
+                logging.info("  %s: success=%.1f%%, avg_reward=%.2f", group_name, g_s or 0, g_r or 0)
+
+
 def update_policy(
     train_metrics: MetricsTracker,
     policy: PreTrainedPolicy,
@@ -394,6 +417,44 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
             f"Start offline training on a fixed dataset, with effective batch size: {effective_batch_size}"
         )
 
+    # Optional: evaluate policy at step 0 (before any training)
+    if (
+        getattr(cfg, "eval_before_train", True)
+        and cfg.env is not None
+        and eval_env is not None
+        and is_main_process
+    ):
+        logging.info("Eval policy at step 0 (before training)")
+        policy.eval()
+        with torch.no_grad(), accelerator.autocast():
+            step_id_0 = get_step_identifier(0, cfg.steps)
+            eval_info_0 = eval_policy_all(
+                envs=eval_env,
+                policy=accelerator.unwrap_model(policy),
+                env_preprocessor=env_preprocessor,
+                env_postprocessor=env_postprocessor,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+                n_episodes=cfg.eval.n_episodes,
+                videos_dir=cfg.output_dir / "eval" / f"videos_step_{step_id_0}",
+                max_episodes_rendered=4,
+                start_seed=cfg.seed,
+                max_parallel_tasks=cfg.env.max_parallel_tasks,
+            )
+        aggregated_0 = eval_info_0["overall"]
+        _log_eval_summary(0, aggregated_0, eval_info_0)
+        if wandb_logger:
+            wandb_log_dict_0 = {
+                "avg_sum_reward": aggregated_0.get("avg_sum_reward"),
+                "pc_success": aggregated_0.get("pc_success"),
+                "eval_s": aggregated_0.get("eval_s"),
+            }
+            wandb_logger.log_dict(wandb_log_dict_0, step=0, mode="eval")
+            if aggregated_0.get("video_paths"):
+                wandb_logger.log_video(aggregated_0["video_paths"][0], step=0, mode="eval")
+        policy.train()
+        accelerator.wait_for_everyone()
+
     for _ in range(step, cfg.steps):
         start_time = time.perf_counter()
         batch = next(dl_iter)
@@ -478,10 +539,7 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
                     )
                 # overall metrics (suite-agnostic)
                 aggregated = eval_info["overall"]
-
-                # optional: per-suite logging
-                for suite, suite_info in eval_info.items():
-                    logging.info("Suite %s aggregated: %s", suite, suite_info)
+                _log_eval_summary(step, aggregated, eval_info)
 
                 # meters/tracker
                 eval_metrics = {

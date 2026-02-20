@@ -55,6 +55,7 @@ class TrainPipelineConfig(HubMixin):
     batch_size: int = 8
     steps: int = 100_000
     eval_freq: int = 20_000
+    eval_before_train: bool = True  # Run one evaluation at step 0 before training (when env + eval_freq are set)
     log_freq: int = 200
     tolerance_s: float = 1e-4
     save_checkpoint: bool = True
