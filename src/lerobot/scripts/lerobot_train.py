@@ -77,6 +77,71 @@ def _log_eval_summary(step: int, aggregated: dict, eval_info: dict) -> None:
                 logging.info("  %s: success=%.1f%%, avg_reward=%.2f", group_name, g_s or 0, g_r or 0)
 
 
+def _evaluate_policy_step(
+    *,
+    step: int,
+    cfg: TrainPipelineConfig,
+    eval_env: Any,
+    policy: PreTrainedPolicy,
+    accelerator: Accelerator,
+    env_preprocessor: Any,
+    env_postprocessor: Any,
+    preprocessor: Any,
+    postprocessor: Any,
+    dataset_num_frames: int,
+    dataset_num_episodes: int,
+    wandb_logger: WandBLogger | None = None,
+) -> dict:
+    """Run one evaluation pass and handle summary/tracker/wandb logging.
+
+    Returns:
+        eval_info returned by ``eval_policy_all``.
+    """
+    step_id = get_step_identifier(step, cfg.steps)
+    with torch.no_grad(), accelerator.autocast():
+        eval_info = eval_policy_all(
+            envs=eval_env,  # dict[suite][task_id] -> vec_env
+            policy=accelerator.unwrap_model(policy),
+            env_preprocessor=env_preprocessor,
+            env_postprocessor=env_postprocessor,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            n_episodes=cfg.eval.n_episodes,
+            videos_dir=cfg.output_dir / "eval" / f"videos_step_{step_id}",
+            max_episodes_rendered=5,
+            start_seed=cfg.seed,
+            max_parallel_tasks=cfg.env.max_parallel_tasks,
+        )
+    aggregated = eval_info["overall"]
+    _log_eval_summary(step, aggregated, eval_info)
+
+    eval_metrics = {
+        "avg_sum_reward": AverageMeter("∑rwrd", ":.3f"),
+        "pc_success": AverageMeter("success", ":.1f"),
+        "eval_s": AverageMeter("eval_s", ":.3f"),
+    }
+    eval_tracker = MetricsTracker(
+        cfg.batch_size,
+        dataset_num_frames,
+        dataset_num_episodes,
+        eval_metrics,
+        initial_step=step,
+        accelerator=accelerator,
+    )
+    eval_tracker.eval_s = aggregated.get("eval_s")
+    eval_tracker.avg_sum_reward = aggregated.get("avg_sum_reward")
+    eval_tracker.pc_success = aggregated.get("pc_success")
+
+    if wandb_logger:
+        wandb_log_dict = {**eval_tracker.to_dict(), **eval_info}
+        wandb_logger.log_dict(wandb_log_dict, step, mode="eval")
+        video_paths = eval_info.get("overall", {}).get("video_paths") or []
+        if video_paths:
+            wandb_logger.log_video(video_paths[0], step, mode="eval")
+
+    return eval_info
+
+
 def update_policy(
     train_metrics: MetricsTracker,
     policy: PreTrainedPolicy,
@@ -426,32 +491,20 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     ):
         logging.info("Eval policy at step 0 (before training)")
         policy.eval()
-        with torch.no_grad(), accelerator.autocast():
-            step_id_0 = get_step_identifier(0, cfg.steps)
-            eval_info_0 = eval_policy_all(
-                envs=eval_env,
-                policy=accelerator.unwrap_model(policy),
-                env_preprocessor=env_preprocessor,
-                env_postprocessor=env_postprocessor,
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
-                n_episodes=cfg.eval.n_episodes,
-                videos_dir=cfg.output_dir / "eval" / f"videos_step_{step_id_0}",
-                max_episodes_rendered=4,
-                start_seed=cfg.seed,
-                max_parallel_tasks=cfg.env.max_parallel_tasks,
-            )
-        aggregated_0 = eval_info_0["overall"]
-        _log_eval_summary(0, aggregated_0, eval_info_0)
-        if wandb_logger:
-            wandb_log_dict_0 = {
-                "avg_sum_reward": aggregated_0.get("avg_sum_reward"),
-                "pc_success": aggregated_0.get("pc_success"),
-                "eval_s": aggregated_0.get("eval_s"),
-            }
-            wandb_logger.log_dict(wandb_log_dict_0, step=0, mode="eval")
-            if aggregated_0.get("video_paths"):
-                wandb_logger.log_video(aggregated_0["video_paths"][0], step=0, mode="eval")
+        _evaluate_policy_step(
+            step=0,
+            cfg=cfg,
+            eval_env=eval_env,
+            policy=policy,
+            accelerator=accelerator,
+            env_preprocessor=env_preprocessor,
+            env_postprocessor=env_postprocessor,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            dataset_num_frames=dataset.num_frames,
+            dataset_num_episodes=dataset.num_episodes,
+            wandb_logger=wandb_logger,
+        )
         policy.train()
         accelerator.wait_for_everyone()
 
@@ -521,47 +574,21 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
 
         if cfg.env and is_eval_step:
             if is_main_process:
-                step_id = get_step_identifier(step, cfg.steps)
                 logging.info(f"Eval policy at step {step}")
-                with torch.no_grad(), accelerator.autocast():
-                    eval_info = eval_policy_all(
-                        envs=eval_env,  # dict[suite][task_id] -> vec_env
-                        policy=accelerator.unwrap_model(policy),
-                        env_preprocessor=env_preprocessor,
-                        env_postprocessor=env_postprocessor,
-                        preprocessor=preprocessor,
-                        postprocessor=postprocessor,
-                        n_episodes=cfg.eval.n_episodes,
-                        videos_dir=cfg.output_dir / "eval" / f"videos_step_{step_id}",
-                        max_episodes_rendered=4,
-                        start_seed=cfg.seed,
-                        max_parallel_tasks=cfg.env.max_parallel_tasks,
-                    )
-                # overall metrics (suite-agnostic)
-                aggregated = eval_info["overall"]
-                _log_eval_summary(step, aggregated, eval_info)
-
-                # meters/tracker
-                eval_metrics = {
-                    "avg_sum_reward": AverageMeter("∑rwrd", ":.3f"),
-                    "pc_success": AverageMeter("success", ":.1f"),
-                    "eval_s": AverageMeter("eval_s", ":.3f"),
-                }
-                eval_tracker = MetricsTracker(
-                    cfg.batch_size,
-                    dataset.num_frames,
-                    dataset.num_episodes,
-                    eval_metrics,
-                    initial_step=step,
+                _evaluate_policy_step(
+                    step=step,
+                    cfg=cfg,
+                    eval_env=eval_env,
+                    policy=policy,
                     accelerator=accelerator,
+                    env_preprocessor=env_preprocessor,
+                    env_postprocessor=env_postprocessor,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    dataset_num_frames=dataset.num_frames,
+                    dataset_num_episodes=dataset.num_episodes,
+                    wandb_logger=wandb_logger,
                 )
-                eval_tracker.eval_s = aggregated.pop("eval_s")
-                eval_tracker.avg_sum_reward = aggregated.pop("avg_sum_reward")
-                eval_tracker.pc_success = aggregated.pop("pc_success")
-                if wandb_logger:
-                    wandb_log_dict = {**eval_tracker.to_dict(), **eval_info}
-                    wandb_logger.log_dict(wandb_log_dict, step, mode="eval")
-                    wandb_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
 
             accelerator.wait_for_everyone()
 
