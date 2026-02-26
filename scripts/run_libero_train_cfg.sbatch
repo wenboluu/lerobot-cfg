@@ -20,7 +20,7 @@ source ~/.bashrc
 mamba activate lerobot
 cd /scratch/wl2707/research/robotics/lerobot
 
-JOB_NAME="pi05_libero_cfg"
+JOB_NAME="pi05_libero_4way_cfg"
 RUN_ID="${JOB_NAME}_$(date +%Y-%m-%d_%H%M)"
 export MUJOCO_GL=egl
 export TOKENIZERS_PARALLELISM=true
@@ -42,7 +42,9 @@ lerobot-train \
   --policy.train_expert_only=true \
   --policy.cfg_enabled=true \
   --policy.cfg_enabled_inference=true \
-  --policy.cfg_guidance_scale=2.0 \
+  --policy.cfg_guidance_scale_vision=1.0 \
+  --policy.cfg_guidance_scale_prompt=1.0 \
+  --policy.cfg_guidance_scale_interaction=1.0 \
   --policy.device=cuda \
   --policy.push_to_hub=false \
   --steps=100000 \

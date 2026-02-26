@@ -51,12 +51,69 @@ from lerobot.utils.constants import (
     OPENPI_ATTENTION_MASK_VALUE,
 )
 
+# PaliGemma token ids for ", State" + ":" (i.e. the 3-token marker ", ▁State" + ":")
+# used to split prompt (task) vs state in the language sequence.
+PI05_STATE_MARKER_TOKEN_IDS = (235269, 3040, 235292)
+
+# Meta-prompts handling (see docstring below):
+# - "Task: ..." = prompt (task description only).
+# - "State: " + state digits + "; \nAction: " = state block. So the literals "State: "
+#   and "; \nAction: " are currently part of the state segment and are masked/unmasked
+#   together with the state values. Best practice: keep this two-way split (prompt vs state
+#   block) so structure is consistent; optionally a future extension could treat
+#   "State: " and "Action: " as a never-masked structure segment for finer CFG control.
+
+
+def _find_prompt_state_lengths_from_tokens(
+    tokens: Tensor, masks: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Find per-sample prompt/state lengths from token ids.
+
+    Searches for the 3-token subsequence PI05_STATE_MARKER_TOKEN_IDS (", ▁State" + ":")
+    independently for each row. The *state* segment includes the literal "State: ", the
+    state value tokens, and "; \\nAction: " (everything from the marker to end of valid).
+
+    Args:
+        tokens: [B, L] token ids
+        masks: [B, L] bool, True where valid
+
+    Returns:
+        prompt_lens: [B], number of language tokens before "State: " (exclusive)
+        state_lens: [B], number of language tokens from "State: " to end of valid sequence
+            (includes "State: ", state values, and "; \\nAction: ")
+    """
+    t0, t1, t2 = PI05_STATE_MARKER_TOKEN_IDS
+    bsize, seqlen = tokens.shape
+    valid_lens = masks.to(dtype=torch.long).sum(dim=1)
+
+    if seqlen < 3:
+        # No marker possible; treat all valid tokens as state.
+        return torch.zeros(bsize, dtype=torch.long, device=tokens.device), valid_lens
+
+    valid_triplets = masks[:, :-2] & masks[:, 1:-1] & masks[:, 2:]
+    marker_matches = (
+        (tokens[:, :-2] == t0)
+        & (tokens[:, 1:-1] == t1)
+        & (tokens[:, 2:] == t2)
+        & valid_triplets
+    )
+
+    has_marker = marker_matches.any(dim=1)
+    first_marker_idx = marker_matches.to(dtype=torch.long).argmax(dim=1)
+
+    # If marker not found: treat full valid sequence as prompt and zero state length.
+    prompt_lens = torch.where(has_marker, first_marker_idx, valid_lens)
+    state_lens = torch.where(has_marker, valid_lens - first_marker_idx, torch.zeros_like(valid_lens))
+    return prompt_lens, state_lens
+
 
 class ActionSelectKwargs(TypedDict, total=False):
     inference_delay: int | None
     prev_chunk_left_over: Tensor | None
     execution_horizon: int | None
-    guidance_scale: float | None
+    guidance_scale_vision: float | None
+    guidance_scale_prompt: float | None
+    guidance_scale_interaction: float | None
 
 
 def get_safe_dtype(target_dtype, device_type):
@@ -750,9 +807,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     def forward(self, images, img_masks, tokens, masks, actions, noise=None, time=None) -> Tensor:
         """Do a full training forward pass and compute the loss.
 
-        When cfg_enabled, duplicates the action chunk along the sequence (cond | uncond),
-        uses block-wise attention so uncond cannot attend to prefix or cond, runs one forward,
-        and supervises both outputs with the same target u_t.
+        When cfg_enabled, uses 4-way CFG with one shared prefix and four suffix blocks:
+        full, state+vision, state+language, state only. Conditioning differences are
+        enforced by fine-grained attention masking over the prefix keys.
         """
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
@@ -777,23 +834,67 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         use_cfg = getattr(self.config, "cfg_enabled", False)
         chunk_size = self.config.chunk_size
         prefix_len = prefix_pad_masks.shape[1]
+        num_lang_tokens = tokens.shape[1]
+        prefix_lang_start = prefix_len - num_lang_tokens
 
         if use_cfg:
-            # Joint cond + uncond: duplicate suffix along sequence, block-wise mask
-            suffix_embs = torch.cat([suffix_embs, suffix_embs], dim=1)
-            suffix_pad_masks = torch.cat([suffix_pad_masks, suffix_pad_masks], dim=1)
-            # adarms_cond stays [B, expert_dim]; LayerNorm broadcasts over the 2*chunk_size sequence
-            suffix_att_masks = torch.cat([suffix_att_masks, suffix_att_masks], dim=1)
+            # 4-way CFG: duplicate suffix into four branches (full, state+vision, state+language, state only)
+            n_blocks = 4
+            suffix_embs = torch.cat([suffix_embs] * n_blocks, dim=1)
+            suffix_pad_masks = torch.cat([suffix_pad_masks] * n_blocks, dim=1)
+            suffix_att_masks = torch.cat([suffix_att_masks] * n_blocks, dim=1)
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
 
         if use_cfg:
-            # Uncond block (second chunk) cannot attend to prefix or to cond block
-            uncond_start = prefix_len + chunk_size
-            att_2d_masks[:, uncond_start:, :prefix_len] = False
-            att_2d_masks[:, uncond_start:, prefix_len:uncond_start] = False
+            prompt_lens, _ = _find_prompt_state_lengths_from_tokens(tokens, masks)
+            bsize = tokens.shape[0]
+            K = att_2d_masks.shape[-1]
+            key_positions_1d = torch.arange(K, device=att_2d_masks.device, dtype=torch.long)
+            key_positions_bc = key_positions_1d[None, :]  # [1, K] for broadcasting with [B, 1]
+            prompt_end = prefix_lang_start + prompt_lens  # [B]
+            # prompt_mask: True for prompt (task text) keys; [B, K]
+            prompt_mask = (key_positions_bc >= prefix_lang_start) & (key_positions_bc < prompt_end[:, None])
+            # vision_drop: True for vision keys; [B, K]
+            vision_drop = (key_positions_bc < prefix_lang_start).expand(bsize, -1)
+
+            # Isolate suffix queries and restrict each branch to its own suffix + prefix only
+            total_suffix = n_blocks * chunk_size
+            suffix_slice = slice(prefix_len, prefix_len + total_suffix)
+            suffix_queries = att_2d_masks[:, suffix_slice, :].reshape(bsize, n_blocks, chunk_size, K)
+            is_any_suffix = (key_positions_1d >= prefix_len) & (key_positions_1d < prefix_len + total_suffix)
+            branch_ids = torch.arange(n_blocks, device=att_2d_masks.device)
+            own_start = prefix_len + branch_ids * chunk_size
+            own_end = own_start + chunk_size
+            own_suffix = (key_positions_1d[None, :] >= own_start[:, None]) & (
+                key_positions_1d[None, :] < own_end[:, None]
+            )  # [4, K]
+            suffix_queries &= (~is_any_suffix | own_suffix)[None, :, None, :]
+
+            # Branch-specific prefix drops (what each branch cannot attend to):
+            #   0: full         — no drop
+            #   1: state+vision — drop prompt
+            #   2: state+lang   — drop vision
+            #   3: state only   — drop vision + prompt
+            no_drop = torch.zeros_like(prompt_mask)
+            branch_drop = torch.stack(
+                [no_drop, prompt_mask, vision_drop, vision_drop | prompt_mask], dim=1
+            )  # [B, 4, K]
+            suffix_queries &= ~branch_drop[:, :, None, :]
+
+            att_2d_masks[:, suffix_slice, :] = suffix_queries.reshape(bsize, total_suffix, K)
+
+        if getattr(self.config, "debug_save_attn_mask", False):
+            self._debug_attn_2d_masks = att_2d_masks.detach().cpu()
+            self._debug_prefix_len = prefix_len
+            self._debug_chunk_size = chunk_size
+            self._debug_prefix_lang_start = prefix_lang_start
+            if use_cfg:
+                self._debug_prompt_lens = prompt_lens.detach().cpu()
+            else:
+                self._debug_prompt_lens = None
 
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
@@ -819,13 +920,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             return self.action_out_proj(suffix_out)
 
         if use_cfg:
-            suffix_out_cond = suffix_out[:, :chunk_size]
-            suffix_out_uncond = suffix_out[:, chunk_size:]
-            v_cond = self._apply_checkpoint(action_out_proj_func, suffix_out_cond)
-            v_uncond = self._apply_checkpoint(action_out_proj_func, suffix_out_uncond)
-            loss_cond = F.mse_loss(u_t, v_cond, reduction="none")
-            loss_uncond = F.mse_loss(u_t, v_uncond, reduction="none")
-            return (loss_cond + loss_uncond) / 2.0
+            suffix_out_4 = suffix_out.reshape(suffix_out.shape[0], n_blocks, chunk_size, -1)
+            v_all = self._apply_checkpoint(action_out_proj_func, suffix_out_4)
+            u_t_expanded = u_t.unsqueeze(1).expand(-1, n_blocks, -1, -1)  # [B, 4, chunk_size, action_dim]
+            loss_per_branch = F.mse_loss(u_t_expanded, v_all, reduction="none")
+            return loss_per_branch.mean(dim=1)
         else:
             suffix_out = suffix_out[:, -chunk_size:]
             v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
@@ -874,9 +973,30 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         )
 
         dt = -1.0 / num_steps
-        guidance_scale = kwargs.get(
-            "guidance_scale", getattr(self.config, "cfg_guidance_scale", 1.0)
-        )
+
+        use_cfg = getattr(self.config, "cfg_enabled_inference", False)
+        cfg_info = None
+        if use_cfg:
+            prefix_len = prefix_pad_masks.shape[1]
+            num_lang_tokens = tokens.shape[1]
+            prefix_lang_start = prefix_len - num_lang_tokens
+            prompt_lens, _ = _find_prompt_state_lengths_from_tokens(tokens, masks)
+            cfg_info = {
+                "prefix_lang_start": prefix_lang_start,
+                "prompt_lens": prompt_lens,
+                "scale_vision": kwargs.get(
+                    "guidance_scale_vision",
+                    getattr(self.config, "cfg_guidance_scale_vision", 1.0),
+                ),
+                "scale_prompt": kwargs.get(
+                    "guidance_scale_prompt",
+                    getattr(self.config, "cfg_guidance_scale_prompt", 1.0),
+                ),
+                "scale_interaction": kwargs.get(
+                    "guidance_scale_interaction",
+                    getattr(self.config, "cfg_guidance_scale_interaction", 1.0),
+                ),
+            }
 
         x_t = noise
         for step in range(num_steps):
@@ -889,7 +1009,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     past_key_values=past_key_values,
                     x_t=input_x_t,
                     timestep=current_timestep,
-                    guidance_scale=guidance_scale,
+                    cfg_info=cfg_info,
                 )
 
             if self._rtc_enabled():
@@ -921,20 +1041,18 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         past_key_values,
         x_t,
         timestep,
-        guidance_scale: float = 1.0,
+        cfg_info: dict | None = None,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep.
 
-        When cfg_enabled_inference and guidance_scale != 1.0, uses classifier-free guidance:
-        duplicates the action chunk, runs one forward with conditional and unconditional
-        (attention-masked) branches, then combines: v = v_uncond + scale * (v_cond - v_uncond).
+        When cfg_info is provided, uses 4-way CFG with factorial ANOVA decomposition:
+            delta_V = 0.5 * ((v_sv - v_s) + (v_svp - v_sp))
+            delta_P = 0.5 * ((v_sp - v_s) + (v_svp - v_sv))
+            delta_VP = v_svp - v_sv - v_sp + v_s
+            v = v_s + scale_V * delta_V + scale_P * delta_P + scale_VP * delta_VP
+        When all scales are 1.0, v = v_svp (the fully conditioned prediction).
         """
-        use_cfg = (
-            getattr(self.config, "cfg_enabled_inference", False)
-            and guidance_scale != 1.0
-        )
-
-        if not use_cfg:
+        if cfg_info is None:
             return self._denoise_step_single(
                 prefix_pad_masks=prefix_pad_masks,
                 past_key_values=past_key_values,
@@ -942,7 +1060,6 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 timestep=timestep,
             )
 
-        # CFG: duplicate action chunk along sequence dim, mask out condition for uncond branch
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
             x_t, timestep
         )
@@ -950,41 +1067,50 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         batch_size = prefix_pad_masks.shape[0]
         prefix_len = prefix_pad_masks.shape[1]
         device = x_t.device
+        n_blocks = 4
 
-        # Duplicate suffix: [cond | uncond]
-        suffix_embs_cfg = torch.cat([suffix_embs, suffix_embs], dim=1)
-        suffix_pad_masks_cfg = torch.cat([suffix_pad_masks, suffix_pad_masks], dim=1)
-        # adarms_cond stays [B, expert_dim]; LayerNorm broadcasts over the 2*chunk_size sequence
-        adarms_cond_cfg = adarms_cond
+        prefix_lang_start = cfg_info["prefix_lang_start"]
+        prompt_lens = cfg_info["prompt_lens"]
+        prompt_end = prefix_lang_start + prompt_lens  # [B]
 
-        # att_masks: two blocks, uncond cannot attend to cond
-        # [1, 0,...,0] + [1, 0,...,0] for chunk_size each
-        suffix_att_masks_cfg = torch.cat(
-            [
-                suffix_att_masks,
-                suffix_att_masks,
-            ],
-            dim=1,
-        )
-        suffix_len_cfg = 2 * chunk_size
+        suffix_embs_cfg = torch.cat([suffix_embs] * n_blocks, dim=1)
+        suffix_pad_masks_cfg = torch.cat([suffix_pad_masks] * n_blocks, dim=1)
+        suffix_att_masks_cfg = torch.cat([suffix_att_masks] * n_blocks, dim=1)
+        total_suffix = n_blocks * chunk_size
 
-        # prefix_pad_2d: [B, suffix_len_cfg, prefix_len]
-        # cond block (rows 0:chunk_size): attend to prefix. uncond block: do NOT attend to prefix
-        prefix_pad_2d_masks = torch.ones(
-            batch_size, suffix_len_cfg, prefix_len, dtype=torch.bool, device=device
-        )
-        prefix_pad_2d_masks[:, chunk_size:, :] = False  # uncond block cannot attend to prefix
+        # Build prefix attention: [B, total_suffix, prefix_len]
+        # Start with full prefix visibility, then apply per-branch drops
+        prefix_pad_2d = prefix_pad_masks[:, None, :].expand(batch_size, total_suffix, prefix_len).clone()
 
-        suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks_cfg, suffix_att_masks_cfg)
-        # Uncond block cannot attend to cond block
-        suffix_att_2d_masks = suffix_att_2d_masks.clone()
-        suffix_att_2d_masks[:, chunk_size:, :chunk_size] = False
+        key_pos = torch.arange(prefix_len, device=device)[None, :]  # [1, prefix_len]
+        prompt_key_mask = (key_pos >= prefix_lang_start) & (key_pos < prompt_end[:, None])  # [B, prefix_len]
+        vision_key_mask = (key_pos < prefix_lang_start).expand(batch_size, -1)  # [B, prefix_len]
 
-        full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
+        # Branch 0 (full): no drop — keep prefix_pad_2d as-is
+        # Branch 1 (state+vision): drop prompt keys
+        b1_start, b1_end = chunk_size, 2 * chunk_size
+        prefix_pad_2d[:, b1_start:b1_end, :] &= ~prompt_key_mask[:, None, :]
+        # Branch 2 (state+lang): drop vision keys
+        b2_start, b2_end = 2 * chunk_size, 3 * chunk_size
+        prefix_pad_2d[:, b2_start:b2_end, :] &= ~vision_key_mask[:, None, :]
+        # Branch 3 (state only): drop vision + prompt keys
+        b3_start, b3_end = 3 * chunk_size, 4 * chunk_size
+        prefix_pad_2d[:, b3_start:b3_end, :] &= ~(vision_key_mask | prompt_key_mask)[:, None, :]
+
+        # Build suffix-to-suffix attention, then restrict cross-branch attention
+        suffix_att_2d = make_att_2d_masks(suffix_pad_masks_cfg, suffix_att_masks_cfg)
+        suffix_att_2d = suffix_att_2d.clone()
+        for i in range(n_blocks):
+            for j in range(n_blocks):
+                if i != j:
+                    suffix_att_2d[:, i * chunk_size:(i + 1) * chunk_size,
+                                  j * chunk_size:(j + 1) * chunk_size] = False
+
+        full_att_2d = torch.cat([prefix_pad_2d, suffix_att_2d], dim=2)
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks_cfg, dim=1) - 1
 
-        full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
+        full_att_2d_4d = self._prepare_attention_masks_4d(full_att_2d)
         self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
 
         if (
@@ -995,20 +1121,31 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             suffix_embs_cfg = suffix_embs_cfg.to(dtype=torch.bfloat16)
 
         outputs_embeds, _ = self.paligemma_with_expert.forward(
-            attention_mask=full_att_2d_masks_4d,
+            attention_mask=full_att_2d_4d,
             position_ids=position_ids,
             past_key_values=past_key_values,
             inputs_embeds=[None, suffix_embs_cfg],
             use_cache=False,
-            adarms_cond=[None, adarms_cond_cfg],
+            adarms_cond=[None, adarms_cond],
         )
 
-        suffix_out = outputs_embeds[1]
-        suffix_out = suffix_out.to(dtype=torch.float32)
-        v_cond = self.action_out_proj(suffix_out[:, :chunk_size])
-        v_uncond = self.action_out_proj(suffix_out[:, chunk_size:])
-        v = v_uncond + guidance_scale * (v_cond - v_uncond)
-        return v
+        suffix_out = outputs_embeds[1].to(dtype=torch.float32)
+        suffix_out_4 = suffix_out.reshape(batch_size, n_blocks, chunk_size, -1)
+        v_all = self.action_out_proj(suffix_out_4)  # [B, 4, chunk_size, action_dim]
+
+        # Branch order: 0=full(svp), 1=state+vision(sv), 2=state+prompt(sp), 3=state(s)
+        v_svp, v_sv, v_sp, v_s = v_all.unbind(dim=1)
+
+        scale_v = cfg_info["scale_vision"]
+        scale_p = cfg_info["scale_prompt"]
+        scale_vp = cfg_info["scale_interaction"]
+
+        # Factorial ANOVA decomposition
+        delta_v = 0.5 * ((v_sv - v_s) + (v_svp - v_sp))
+        delta_p = 0.5 * ((v_sp - v_s) + (v_svp - v_sv))
+        delta_vp = v_svp - v_sv - v_sp + v_s
+
+        return v_s + scale_v * delta_v + scale_p * delta_p + scale_vp * delta_vp
 
     def _denoise_step_single(
         self,

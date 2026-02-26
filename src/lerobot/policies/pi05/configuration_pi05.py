@@ -81,10 +81,13 @@ class PI05Config(PreTrainedConfig):
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections
 
-    # Classifier-free guidance (CFG)
-    cfg_enabled: bool = False  # Enable CFG: train/infer with cond + uncond in one forward (attention mask)
-    cfg_guidance_scale: float = 1.5  # Inference: output = uncond + scale * (cond - uncond)
-    cfg_enabled_inference: bool = False  # Enable CFG during inference
+    # Classifier-free guidance (CFG): 4-way (full | state+vision | state+lang | state only)
+    cfg_enabled: bool = False  # Enable 4-way CFG during training: shared prefix, 4 suffix branches, averaged loss
+    cfg_guidance_scale_vision: float = 1.0  # Guidance scale for vision main effect (delta_V)
+    cfg_guidance_scale_prompt: float = 1.0  # Guidance scale for prompt main effect (delta_P)
+    cfg_guidance_scale_interaction: float = 1.0  # Guidance scale for vision-prompt interaction (delta_VP)
+    cfg_enabled_inference: bool = False  # Enable 4-way CFG during inference
+    debug_save_attn_mask: bool = False  # If True, save last att_2d_masks to model._debug_attn_2d_masks (for tests/viz)
 
     # Optimizer settings: see openpi `AdamW`
     optimizer_lr: float = 2.5e-5  # see openpi `CosineDecaySchedule: peak_lr`
