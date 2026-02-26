@@ -2,7 +2,7 @@
 #SBATCH --job-name=pi05-libero-cfg
 #SBATCH --output=/scratch/wl2707/research/robotics/lerobot/outputs/logs/%x_%j.out
 #SBATCH --error=/scratch/wl2707/research/robotics/lerobot/outputs/logs/%x_%j.err
-#SBATCH --time=12:00:00
+#SBATCH --time=4:00:00
 #SBATCH --account=torch_pr_63_tandon_advanced
 #SBATCH --cpus-per-task=8
 #SBATCH --mail-user=wl2707@nyu.edu
@@ -47,14 +47,14 @@ lerobot-train \
   --policy.cfg_guidance_scale_interaction=1.0 \
   --policy.device=cuda \
   --policy.push_to_hub=false \
-  --steps=100000 \
+  --steps=20000 \
   --batch_size=16 \
   --num_workers=8 \
-  --eval_freq=10000 \
+  --eval_freq=5000 \
   --eval.batch_size=5 \
   --eval.n_episodes=10 \
   --wandb.enable=true \
   --wandb.disable_artifact=true \
   --log_freq=100 \
-  --save_freq=100000 \
+  --save_freq=5000 \
   --eval_before_train=true
