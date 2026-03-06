@@ -3,7 +3,7 @@
 #SBATCH --output=/scratch/wl2707/research/robotics/lerobot/outputs/logs/%x_%j.out
 #SBATCH --error=/scratch/wl2707/research/robotics/lerobot/outputs/logs/%x_%j.err
 #SBATCH --time=01:30:00
-#SBATCH --account=torch_pr_63_general
+#SBATCH --account=torch_pr_637_tandon_advanced
 #SBATCH --cpus-per-task=10
 #SBATCH --mail-user=wl2707@nyu.edu
 #SBATCH --mail-type=ALL
@@ -24,7 +24,8 @@ DIR1="./outputs/eval/${RUN_ID}/spatial_object"
 DIR2="./outputs/eval/${RUN_ID}/10_goal"
 # DIR3="./outputs/eval/${RUN_ID}/libero90"
 
-W_CFG_PATH="outputs/train/pi05_libero_cfg_2026-02-23_0231/checkpoints/020000/pretrained_model"
+# 4-way CFG model (vision / prompt / interaction scales)
+W_CFG_PATH="/scratch/wl2707/research/robotics/lerobot/outputs/train/pi05_libero_4way_cfg_2026-02-26_0141/checkpoints/last/pretrained_model"
 
 lerobot-eval \
   --env.task=libero_spatial,libero_object \
@@ -35,7 +36,9 @@ lerobot-eval \
   --policy.compile_model=false \
   --policy.n_action_steps=10 \
   --policy.cfg_enabled_inference=true \
-  --policy.cfg_guidance_scale=${CFG_scale} \
+  --policy.cfg_guidance_scale_vision=${CFG_scale} \
+  --policy.cfg_guidance_scale_prompt=${CFG_scale} \
+  --policy.cfg_guidance_scale_interaction=2.0 \
   --policy.device=cuda \
   --policy.path=${W_CFG_PATH}
 
@@ -48,7 +51,9 @@ lerobot-eval \
   --policy.compile_model=false \
   --policy.n_action_steps=10 \
   --policy.cfg_enabled_inference=true \
-  --policy.cfg_guidance_scale=${CFG_scale} \
+  --policy.cfg_guidance_scale_vision=${CFG_scale} \
+  --policy.cfg_guidance_scale_prompt=${CFG_scale} \
+  --policy.cfg_guidance_scale_interaction=2.0 \
   --policy.device=cuda \
   --policy.path=${W_CFG_PATH}
 
@@ -61,7 +66,9 @@ lerobot-eval \
 #   --policy.compile_model=false \
 #   --policy.n_action_steps=10 \
 #   --policy.cfg_enabled_inference=true \
-#   --policy.cfg_guidance_scale=${CFG_scale} \
+#   --policy.cfg_guidance_scale_vision=${CFG_scale} \
+#   --policy.cfg_guidance_scale_prompt=${CFG_scale} \
+#   --policy.cfg_guidance_scale_interaction=${CFG_scale} \
 #   --policy.device=cuda \
 #   --policy.path=${W_CFG_PATH}
   
