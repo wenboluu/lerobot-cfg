@@ -795,7 +795,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         pad_masks.append(action_time_mask)
 
         # Set attention masks so that image, language and state inputs do not attend to action tokens
-        att_masks += [1] + ([0] * (self.config.chunk_size - 1))
+        # NOTE: Use the actual suffix length, not config.chunk_size, so this works for
+        # variable-length action horizons during benchmarking/inference.
+        att_masks += [1] + ([0] * (action_time_dim - 1))
 
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
@@ -832,7 +834,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
 
         use_cfg = getattr(self.config, "cfg_enabled", False)
-        chunk_size = self.config.chunk_size
+        # Use the actual action horizon for this forward pass.
+        chunk_size = x_t.shape[1]
         prefix_len = prefix_pad_masks.shape[1]
         num_lang_tokens = tokens.shape[1]
         prefix_lang_start = prefix_len - num_lang_tokens
@@ -1063,7 +1066,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
             x_t, timestep
         )
-        chunk_size = self.config.chunk_size
+        # Use the actual action horizon for this denoise step.
+        chunk_size = x_t.shape[1]
         batch_size = prefix_pad_masks.shape[0]
         prefix_len = prefix_pad_masks.shape[1]
         device = x_t.device
@@ -1145,7 +1149,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         delta_p = 0.5 * ((v_sp - v_s) + (v_svp - v_sv))
         delta_vp = v_svp - v_sv - v_sp + v_s
 
-        return v_s + scale_v * delta_v + scale_p * delta_p + scale_vp * delta_vp
+        # return v_s + scale_v * delta_v + scale_p * delta_p + scale_vp * delta_vp
+        return v_s + scale_vp * (v_svp - v_s)
 
     def _denoise_step_single(
         self,
@@ -1185,7 +1190,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         )
 
         suffix_out = outputs_embeds[1]
-        suffix_out = suffix_out[:, -self.config.chunk_size :]
+        # Use the actual suffix length for this forward pass.
+        suffix_out = suffix_out[:, -x_t.shape[1] :]
         suffix_out = suffix_out.to(dtype=torch.float32)
         return self.action_out_proj(suffix_out)
 
