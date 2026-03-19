@@ -3,7 +3,7 @@
 #SBATCH --output=/scratch/wl2707/research/robotics/lerobot/outputs/logs/%x_%j.out
 #SBATCH --error=/scratch/wl2707/research/robotics/lerobot/outputs/logs/%x_%j.err
 #SBATCH --time=4:00:00
-#SBATCH --account=torch_pr_63_tandon_advanced
+#SBATCH --account=torch_pr_637_tandon_advanced
 #SBATCH --cpus-per-task=8
 #SBATCH --mail-user=wl2707@nyu.edu
 #SBATCH --mail-type=ALL
@@ -20,7 +20,7 @@ source ~/.bashrc
 mamba activate lerobot
 cd /scratch/wl2707/research/robotics/lerobot
 
-JOB_NAME="pi05_libero_4way_cfg"
+JOB_NAME="pi05_libero_4way_math_cfg"
 RUN_ID="${JOB_NAME}_$(date +%Y-%m-%d_%H%M)"
 export MUJOCO_GL=egl
 export TOKENIZERS_PARALLELISM=true
@@ -44,7 +44,7 @@ lerobot-train \
   --policy.cfg_enabled_inference=true \
   --policy.cfg_guidance_scale_vision=1.0 \
   --policy.cfg_guidance_scale_prompt=1.0 \
-  --policy.cfg_guidance_scale_interaction=1.0 \
+  --policy.cfg_guidance_scale_state=1.0 \
   --policy.device=cuda \
   --policy.push_to_hub=false \
   --steps=20000 \
@@ -57,4 +57,4 @@ lerobot-train \
   --wandb.disable_artifact=true \
   --log_freq=100 \
   --save_freq=5000 \
-  --eval_before_train=true
+  --eval_before_train=false

@@ -6,8 +6,8 @@ then plots the 2D attention mask (query vs key) for the first batch sample.
 Uses the same config/setup as train_pi05_minimal.py in this folder.
 
 Run from repo root (with env that has lerobot deps, e.g. mamba activate lerobot):
-  PYTHONPATH=src python debug/test_pi05_cfg_attention_mask.py
-  PYTHONPATH=src python debug/test_pi05_cfg_attention_mask.py --dataset.repo_id=HuggingFaceVLA/libero --policy.cfg_enabled=true --policy.debug_save_attn_mask=true --batch_size=2
+  PYTHONPATH=src python debug/scripts/test_pi05_cfg_attention_mask.py
+  PYTHONPATH=src python debug/scripts/test_pi05_cfg_attention_mask.py --dataset.repo_id=HuggingFaceVLA/libero --policy.cfg_enabled=true --policy.debug_save_attn_mask=true --batch_size=2
 """
 
 import logging

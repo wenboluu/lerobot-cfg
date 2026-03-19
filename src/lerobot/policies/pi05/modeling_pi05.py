@@ -17,6 +17,7 @@
 import builtins
 import logging
 import math
+import os
 from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict
@@ -113,7 +114,7 @@ class ActionSelectKwargs(TypedDict, total=False):
     execution_horizon: int | None
     guidance_scale_vision: float | None
     guidance_scale_prompt: float | None
-    guidance_scale_interaction: float | None
+    guidance_scale_state: float | None
 
 
 def get_safe_dtype(target_dtype, device_type):
@@ -621,7 +622,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         super().__init__()
         self.config = config
         self.rtc_processor = rtc_processor
-
+        self.save_flag = True
         paligemma_config = get_gemma_config(config.paligemma_variant)
         action_expert_config = get_gemma_config(config.action_expert_variant)
 
@@ -810,7 +811,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         """Do a full training forward pass and compute the loss.
 
         When cfg_enabled, uses 4-way CFG with one shared prefix and four suffix blocks:
-        full, state+vision, state+language, state only. Conditioning differences are
+        full, state+vision, state only, and unconditional. Conditioning differences are
         enforced by fine-grained attention masking over the prefix keys.
         """
         if noise is None:
@@ -841,7 +842,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         prefix_lang_start = prefix_len - num_lang_tokens
 
         if use_cfg:
-            # 4-way CFG: duplicate suffix into four branches (full, state+vision, state+language, state only)
+            # 4-way CFG: duplicate suffix into four branches (full, state+vision, state only, uncond)
             n_blocks = 4
             suffix_embs = torch.cat([suffix_embs] * n_blocks, dim=1)
             suffix_pad_masks = torch.cat([suffix_pad_masks] * n_blocks, dim=1)
@@ -858,6 +859,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             key_positions_1d = torch.arange(K, device=att_2d_masks.device, dtype=torch.long)
             key_positions_bc = key_positions_1d[None, :]  # [1, K] for broadcasting with [B, 1]
             prompt_end = prefix_lang_start + prompt_lens  # [B]
+            prefix_mask = (key_positions_bc < prefix_len).expand(bsize, -1)  # [B, K], all prefix keys (vision + prompt)
             # prompt_mask: True for prompt (task text) keys; [B, K]
             prompt_mask = (key_positions_bc >= prefix_lang_start) & (key_positions_bc < prompt_end[:, None])
             # vision_drop: True for vision keys; [B, K]
@@ -877,13 +879,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             suffix_queries &= (~is_any_suffix | own_suffix)[None, :, None, :]
 
             # Branch-specific prefix drops (what each branch cannot attend to):
-            #   0: full         — no drop
-            #   1: state+vision — drop prompt
-            #   2: state+lang   — drop vision
-            #   3: state only   — drop vision + prompt
+            #   0: full           — no drop
+            #   1: state+vision   — drop prompt
+            #   2: state only     — drop vision + prompt
+            #   3: unconditional  — drop all prefix (vision + prompt)
             no_drop = torch.zeros_like(prompt_mask)
             branch_drop = torch.stack(
-                [no_drop, prompt_mask, vision_drop, vision_drop | prompt_mask], dim=1
+                [no_drop, prompt_mask, vision_drop | prompt_mask, prefix_mask], dim=1
             )  # [B, 4, K]
             suffix_queries &= ~branch_drop[:, :, None, :]
 
@@ -995,9 +997,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     "guidance_scale_prompt",
                     getattr(self.config, "cfg_guidance_scale_prompt", 1.0),
                 ),
-                "scale_interaction": kwargs.get(
-                    "guidance_scale_interaction",
-                    getattr(self.config, "cfg_guidance_scale_interaction", 1.0),
+                "scale_state": kwargs.get(
+                    "guidance_scale_state",
+                    getattr(self.config, "cfg_guidance_scale_state", 1.0),
                 ),
             }
 
@@ -1048,11 +1050,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep.
 
-        When cfg_info is provided, uses 4-way CFG with factorial ANOVA decomposition:
-            delta_V = 0.5 * ((v_sv - v_s) + (v_svp - v_sp))
-            delta_P = 0.5 * ((v_sp - v_s) + (v_svp - v_sv))
-            delta_VP = v_svp - v_sv - v_sp + v_s
-            v = v_s + scale_V * delta_V + scale_P * delta_P + scale_VP * delta_VP
+        When cfg_info is provided, uses 4-way CFG with additive composition:
+            v = v_o + scale_s * (v_s - v_o) + scale_v * (v_sv - v_s) + scale_p * (v_svp - v_sv)
+        where v_o = unconditional, v_s = state-only, v_sv = state+vision, v_svp = full.
         When all scales are 1.0, v = v_svp (the fully conditioned prediction).
         """
         if cfg_info is None:
@@ -1090,16 +1090,16 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         prompt_key_mask = (key_pos >= prefix_lang_start) & (key_pos < prompt_end[:, None])  # [B, prefix_len]
         vision_key_mask = (key_pos < prefix_lang_start).expand(batch_size, -1)  # [B, prefix_len]
 
-        # Branch 0 (full): no drop — keep prefix_pad_2d as-is
-        # Branch 1 (state+vision): drop prompt keys
+        # Branch 0 (full, v_svp): no drop — keep prefix_pad_2d as-is
+        # Branch 1 (state+vision, v_sv): drop prompt keys
         b1_start, b1_end = chunk_size, 2 * chunk_size
         prefix_pad_2d[:, b1_start:b1_end, :] &= ~prompt_key_mask[:, None, :]
-        # Branch 2 (state+lang): drop vision keys
+        # Branch 2 (state only, v_s): drop vision + prompt keys
         b2_start, b2_end = 2 * chunk_size, 3 * chunk_size
-        prefix_pad_2d[:, b2_start:b2_end, :] &= ~vision_key_mask[:, None, :]
-        # Branch 3 (state only): drop vision + prompt keys
+        prefix_pad_2d[:, b2_start:b2_end, :] &= ~(vision_key_mask | prompt_key_mask)[:, None, :]
+        # Branch 3 (unconditional, v_o): drop all prefix (no conditioning)
         b3_start, b3_end = 3 * chunk_size, 4 * chunk_size
-        prefix_pad_2d[:, b3_start:b3_end, :] &= ~(vision_key_mask | prompt_key_mask)[:, None, :]
+        prefix_pad_2d[:, b3_start:b3_end, :] = False
 
         # Build suffix-to-suffix attention, then restrict cross-branch attention
         suffix_att_2d = make_att_2d_masks(suffix_pad_masks_cfg, suffix_att_masks_cfg)
@@ -1137,20 +1137,31 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         suffix_out_4 = suffix_out.reshape(batch_size, n_blocks, chunk_size, -1)
         v_all = self.action_out_proj(suffix_out_4)  # [B, 4, chunk_size, action_dim]
 
-        # Branch order: 0=full(svp), 1=state+vision(sv), 2=state+prompt(sp), 3=state(s)
-        v_svp, v_sv, v_sp, v_s = v_all.unbind(dim=1)
+        # Branch order: 0=full(svp), 1=state+vision(sv), 2=state(s), 3=uncond(o)
+        v_svp, v_sv, v_s, v_o = v_all.unbind(dim=1)
 
         scale_v = cfg_info["scale_vision"]
         scale_p = cfg_info["scale_prompt"]
-        scale_vp = cfg_info["scale_interaction"]
+        scale_s = cfg_info["scale_state"]
 
-        # Factorial ANOVA decomposition
-        delta_v = 0.5 * ((v_sv - v_s) + (v_svp - v_sp))
-        delta_p = 0.5 * ((v_sp - v_s) + (v_svp - v_sv))
-        delta_vp = v_svp - v_sv - v_sp + v_s
+        # Store the actual scale values in a tensor for later use
+        save_path = "outputs/tensors/velocities.pt"
 
-        # return v_s + scale_v * delta_v + scale_p * delta_p + scale_vp * delta_vp
-        return v_s + scale_vp * (v_svp - v_s)
+        # Ensure directory exists
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+        if self.save_flag:
+            if os.path.exists(save_path):
+
+                data = torch.load(save_path, map_location=v_all.device)
+                new_data = torch.cat([data, v_all[0].unsqueeze(0)], dim=0)
+
+                self.save_flag = new_data.shape[0] < 1000
+                torch.save(new_data, save_path)
+            else:
+                torch.save(v_all[0].unsqueeze(0), save_path)
+
+        return v_o + scale_s * (v_s - v_o) + scale_v * (v_sv - v_s) + scale_p * (v_svp - v_sv)
 
     def _denoise_step_single(
         self,

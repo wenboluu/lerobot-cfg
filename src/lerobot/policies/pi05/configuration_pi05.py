@@ -81,11 +81,11 @@ class PI05Config(PreTrainedConfig):
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections
 
-    # Classifier-free guidance (CFG): 4-way (full | state+vision | state+lang | state only)
+    # Classifier-free guidance (CFG): 4-way (full | state+vision | state only | uncond)
     cfg_enabled: bool = False  # Enable 4-way CFG during training: shared prefix, 4 suffix branches, averaged loss
-    cfg_guidance_scale_vision: float = 1.0  # Guidance scale for vision main effect (delta_V)
-    cfg_guidance_scale_prompt: float = 1.0  # Guidance scale for prompt main effect (delta_P)
-    cfg_guidance_scale_interaction: float = 1.0  # Guidance scale for vision-prompt interaction (delta_VP)
+    cfg_guidance_scale_vision: float = 1.0  # scale_v: vision effect (v_sv - v_s) in v = v_o + scale_s*(v_s-v_o) + scale_v*(v_sv-v_s) + scale_p*(v_svp-v_sv)
+    cfg_guidance_scale_prompt: float = 1.0  # scale_p: prompt effect (v_svp - v_sv)
+    cfg_guidance_scale_state: float = 1.0  # scale_s: state effect (v_s - v_o)
     cfg_enabled_inference: bool = False  # Enable 4-way CFG during inference
     debug_save_attn_mask: bool = False  # If True, save last att_2d_masks to model._debug_attn_2d_masks (for tests/viz)
 
