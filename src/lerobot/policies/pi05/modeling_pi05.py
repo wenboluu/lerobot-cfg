@@ -1144,23 +1144,6 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         scale_p = cfg_info["scale_prompt"]
         scale_s = cfg_info["scale_state"]
 
-        # Store the actual scale values in a tensor for later use
-        save_path = "outputs/tensors/velocities.pt"
-
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
-
-        if self.save_flag:
-            if os.path.exists(save_path):
-
-                data = torch.load(save_path, map_location=v_all.device)
-                new_data = torch.cat([data, v_all[0].unsqueeze(0)], dim=0)
-
-                self.save_flag = new_data.shape[0] < 1000
-                torch.save(new_data, save_path)
-            else:
-                torch.save(v_all[0].unsqueeze(0), save_path)
-
         return v_o + scale_s * (v_s - v_o) + scale_v * (v_sv - v_s) + scale_p * (v_svp - v_sv)
 
     def _denoise_step_single(
