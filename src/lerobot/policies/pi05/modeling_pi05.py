@@ -1217,7 +1217,9 @@ class PI05Policy(PreTrainedPolicy):
         if config.gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
 
-        self.model.to(config.device)
+        # Skip device move if on meta device (from_pretrained handles it after loading weights)
+        if not any(p.is_meta for p in self.model.parameters()):
+            self.model.to(config.device)
 
         self.reset()
 
@@ -1260,41 +1262,54 @@ class PI05Policy(PreTrainedPolicy):
                 **kwargs,
             )
 
-        # Initialize model without loading weights
-        # Check if dataset_stats were provided in kwargs
-        model = cls(config, **kwargs)
-
-        # Now manually load and remap the state dict
+        # Resolve the weights file first, before model init
+        print(f"Loading model from: {pretrained_name_or_path}")
+        resolved_file = None
         try:
-            # Try to load the pytorch_model.bin or model.safetensors file
-            print(f"Loading model from: {pretrained_name_or_path}")
-            try:
-                from transformers.utils import cached_file
+            from transformers.utils import cached_file
 
-                # Try safetensors first
-                resolved_file = cached_file(
-                    pretrained_name_or_path,
-                    "model.safetensors",
-                    cache_dir=kwargs.get("cache_dir"),
-                    force_download=kwargs.get("force_download", False),
-                    resume_download=kwargs.get("resume_download"),
-                    proxies=kwargs.get("proxies"),
-                    use_auth_token=kwargs.get("use_auth_token"),
-                    revision=kwargs.get("revision"),
-                    local_files_only=kwargs.get("local_files_only", False),
-                )
+            resolved_file = cached_file(
+                pretrained_name_or_path,
+                "model.safetensors",
+                cache_dir=kwargs.get("cache_dir"),
+                force_download=kwargs.get("force_download", False),
+                resume_download=kwargs.get("resume_download"),
+                proxies=kwargs.get("proxies"),
+                token=kwargs.get("token"),
+                revision=kwargs.get("revision"),
+                local_files_only=kwargs.get("local_files_only", False),
+            )
+        except Exception as e:
+            print(f"Could not resolve pretrained weights: {e}")
+
+        # Initialize model on meta device to skip random weight init, then load directly
+        if resolved_file is not None:
+            import time as _time
+
+            t0 = _time.perf_counter()
+            with torch.device("meta"):
+                model = cls(config, **kwargs)
+            print(f"✓ Model structure created on meta device in {_time.perf_counter() - t0:.1f}s")
+        else:
+            model = cls(config, **kwargs)
+            print("Returning model without loading pretrained weights")
+            return model
+
+        # Load state dict (expects keys with "model." prefix)
+        try:
+            try:
                 from safetensors.torch import load_file
 
-                # Load directly to target device to avoid a full CPU copy (reduces CPU memory peak)
-                load_device = config.device if config.device else "cpu"
-                original_state_dict = load_file(resolved_file, device=load_device)
+                original_state_dict = load_file(resolved_file)
                 print("✓ Loaded state dict from model.safetensors")
             except Exception as e:
                 print(f"Could not load state dict from remote files: {e}")
                 print("Returning model without loading pretrained weights")
+                # Re-init on real device since meta model has no real weights
+                model = cls(config, **kwargs)
                 return model
 
-            # First, fix any key differences # see openpi `model.py, _fix_pytorch_state_dict_keys`
+            # First, fix any key differences (see openpi model.py, _fix_pytorch_state_dict_keys)
             fixed_state_dict = model._fix_pytorch_state_dict_keys(original_state_dict, model.config)
 
             # Then add "model." prefix for all keys that don't already have it
@@ -1306,17 +1321,16 @@ class PI05Policy(PreTrainedPolicy):
                     new_key = f"model.{key}"
                     remapped_state_dict[new_key] = value
                     remap_count += 1
-                    if remap_count <= 10:  # Only print first 10 to avoid spam
-                        print(f"Remapped: {key} -> {new_key}")
                 else:
                     remapped_state_dict[key] = value
 
             if remap_count > 0:
                 print(f"Remapped {remap_count} state dict keys")
 
-            # Load the remapped state dict into the model
+            # Materialize meta tensors on the target device, then load weights
+            device = config.device if config.device else "cpu"
+            model.to_empty(device=device)
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=strict)
-            del original_state_dict, fixed_state_dict, remapped_state_dict
 
             if missing_keys:
                 print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
@@ -1342,7 +1356,7 @@ class PI05Policy(PreTrainedPolicy):
                 print("All keys loaded successfully!")
 
         except Exception as e:
-            print(f"Warning: Could not remap state dict keys: {e}")
+            print(f"Warning: Could not load state dict: {e}")
 
         return model
 
