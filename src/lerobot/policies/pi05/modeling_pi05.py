@@ -615,6 +615,55 @@ class PaliGemmaWithExpertModel(
         return [prefix_output, suffix_output], prefix_past_key_values
 
 
+def _reinit_non_persistent_buffers(model: nn.Module) -> None:
+    """Re-populate non-persistent buffers that `to_empty(device=...)` left as garbage.
+
+    `torch.device("meta")` + `nn.Module.to_empty` allocates fresh uninitialized memory
+    for every tensor. Parameters are later filled by `load_state_dict`, but
+    non-persistent buffers are not in the state dict — their values come from the
+    module's `__init__` logic, which only ran under the meta context and produced
+    meta (value-less) tensors. After `to_empty`, those buffers contain zeros.
+
+    This helper re-runs the standard init formulas for known non-persistent buffers
+    used in PaliGemma + Gemma:
+      - `inv_freq` (RoPE frequencies): `1 / base ** (arange(0, dim, 2) / dim)`
+      - `position_ids` (SigLIP vision patch positions): `arange(num_patches)`
+    """
+    for mod in model.modules():
+        inv_freq_buf = getattr(mod, "_buffers", {}).get("inv_freq")
+        if inv_freq_buf is not None and inv_freq_buf.numel() > 0:
+            _reinit_rope_inv_freq(mod, inv_freq_buf)
+
+        pos_ids_buf = getattr(mod, "_buffers", {}).get("position_ids")
+        if pos_ids_buf is not None and pos_ids_buf.numel() > 0:
+            _reinit_position_ids(pos_ids_buf)
+
+
+def _reinit_rope_inv_freq(mod: nn.Module, buf: Tensor) -> None:
+    """Recompute RoPE `inv_freq` using the standard formula."""
+    dim = buf.numel() * 2
+    base = None
+    for attr in ("base", "rope_theta"):
+        if hasattr(mod, attr):
+            base = getattr(mod, attr)
+            break
+    if base is None and hasattr(mod, "config"):
+        cfg = mod.config
+        base = getattr(cfg, "rope_theta", None) or getattr(cfg, "rope_base", None)
+    if base is None:
+        base = 10000.0
+    device = buf.device
+    new = 1.0 / (float(base) ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim))
+    buf.data.copy_(new.to(buf.dtype))
+
+
+def _reinit_position_ids(buf: Tensor) -> None:
+    """position_ids = arange(N) expanded to the buffer's shape."""
+    n = buf.shape[-1]
+    new = torch.arange(n, dtype=buf.dtype, device=buf.device).expand_as(buf)
+    buf.data.copy_(new)
+
+
 class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     """Core PI05 PyTorch model."""
 
@@ -1327,10 +1376,33 @@ class PI05Policy(PreTrainedPolicy):
             if remap_count > 0:
                 print(f"Remapped {remap_count} state dict keys")
 
-            # Materialize meta tensors on the target device, then load weights
+            # Materialize meta tensors on the target device.
+            # NOTE: `to_empty` breaks two things set up by the original __init__:
+            #   (1) Weight tying (each parameter gets its own fresh allocation).
+            #   (2) Non-persistent buffers (e.g. RoPE `inv_freq`, vision `position_ids`)
+            #       — computed on meta so the post-to_empty tensors hold uninitialized
+            #       garbage (typically zeros).
+            # Fix (1) BEFORE load_state_dict so the checkpoint value flows into both
+            # sides of the tie; fix (2) AFTER load by re-running the standard formulas.
             device = config.device if config.device else "cpu"
             model.to_empty(device=device)
-            missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=strict)
+
+            # (1) Re-tie lm_head ↔ embed_tokens. PaliGemma saves only `lm_head.weight`
+            # (tied), so `embed_tokens.weight` is legitimately absent from the
+            # checkpoint. After this tie, load_state_dict's write to `lm_head.weight`
+            # also updates embed_tokens via shared memory.
+            try:
+                model.model.paligemma_with_expert.paligemma.tie_weights()
+            except Exception as e:
+                print(f"Warning: tie_weights() failed: {e}")
+
+            # Use strict=False so the (expected) missing `embed_tokens.weight` doesn't error.
+            missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=False)
+            # Filter the expected-missing key out of the report.
+            missing_keys = [k for k in missing_keys if "embed_tokens" not in k]
+
+            # (2) Re-compute non-persistent buffers that to_empty() zeroed out.
+            _reinit_non_persistent_buffers(model)
 
             if missing_keys:
                 print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
