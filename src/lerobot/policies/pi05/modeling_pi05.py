@@ -664,6 +664,46 @@ def _reinit_position_ids(buf: Tensor) -> None:
     buf.data.copy_(new)
 
 
+class CFGScaleHead(nn.Module):
+    """Predicts per-sample, per-timestep guidance scales for 4-way CFG.
+
+    Input: pooled VLM prefix hidden states + timestep embedding.
+    Output: 3 positive scales (state, vision, prompt) via softplus.
+    Initialized so output ≈ 1.0 (identity behavior).
+    """
+
+    def __init__(self, prefix_dim: int, time_dim: int, head_hidden_dim: int = 256):
+        super().__init__()
+        # Project prefix and timestep to a common hidden_dim, then concat
+        self.prefix_proj = nn.Linear(prefix_dim, head_hidden_dim)
+        self.time_proj = nn.Linear(time_dim, head_hidden_dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(head_hidden_dim * 2, head_hidden_dim),
+            nn.SiLU(),
+            nn.Linear(head_hidden_dim, head_hidden_dim),
+            nn.SiLU(),
+            nn.Linear(head_hidden_dim, 3),
+        )
+        # Init final layer with small weights so initial output ≈ softplus(bias) ≈ 1.0,
+        # but non-zero weights so gradients flow through upstream layers from step 1.
+        # log(e - 1) ≈ 0.5414 makes softplus(bias) = 1.0.
+        nn.init.normal_(self.mlp[-1].weight, std=1e-4)
+        nn.init.constant_(self.mlp[-1].bias, math.log(math.e - 1))
+
+    def forward(self, pooled_prefix: Tensor, timestep_emb: Tensor) -> Tensor:
+        """
+        Args:
+            pooled_prefix: [B, prefix_dim] mean-pooled VLM prefix hidden states (detached)
+            timestep_emb: [B, time_dim] from time MLP (adarms_cond)
+        Returns:
+            scales: [B, 3] positive values (state, vision, prompt)
+        """
+        p = self.prefix_proj(pooled_prefix)
+        t = self.time_proj(timestep_emb)
+        x = torch.cat([p, t], dim=-1)
+        return F.softplus(self.mlp(x))
+
+
 class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     """Core PI05 PyTorch model."""
 
@@ -695,6 +735,15 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         self.time_mlp_in = nn.Linear(action_expert_config.width, action_expert_config.width)
         self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
+
+        # Learned CFG scale head (optional)
+        self.scale_head = None
+        if getattr(config, "cfg_scale_head_enabled", False):
+            self.scale_head = CFGScaleHead(
+                prefix_dim=paligemma_config.width,
+                time_dim=action_expert_config.width,
+                head_hidden_dim=getattr(config, "cfg_scale_head_hidden_dim", 256),
+            )
 
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
@@ -731,6 +780,29 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.paligemma_with_expert.paligemma.vision_tower.gradient_checkpointing = False
         self.paligemma_with_expert.gemma_expert.model.gradient_checkpointing = False
         logging.info("Disabled gradient checkpointing for PI05Pytorch model")
+
+    def _freeze_for_scale_head_training(self):
+        """Freeze all parameters except the scale head."""
+        for param in self.parameters():
+            param.requires_grad = False
+        if self.scale_head is not None:
+            for param in self.scale_head.parameters():
+                param.requires_grad = True
+            trainable = sum(p.numel() for p in self.scale_head.parameters())
+            logging.info(f"Frozen backbone, training scale_head only ({trainable:,} params)")
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if getattr(self.config, "train_scale_head_only", False):
+            # Keep backbone in eval, only scale head in train
+            self.paligemma_with_expert.eval()
+            self.action_in_proj.eval()
+            self.action_out_proj.eval()
+            self.time_mlp_in.eval()
+            self.time_mlp_out.eval()
+            if self.scale_head is not None:
+                self.scale_head.train(mode)
+        return self
 
     def _rtc_enabled(self):
         return self.config.rtc_config is not None and self.config.rtc_config.enabled
@@ -914,10 +986,12 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             # vision_drop: True for vision keys; [B, K]
             vision_drop = (key_positions_bc < prefix_lang_start).expand(bsize, -1)
 
-            # Isolate suffix queries and restrict each branch to its own suffix + prefix only
+            # Isolate suffix queries and restrict each branch to its own suffix + prefix only.
+            # Clone so that in-place updates below don't alias att_2d_masks (otherwise the final
+            # slice assignment hits PyTorch's memory-overlap check).
             total_suffix = n_blocks * chunk_size
             suffix_slice = slice(prefix_len, prefix_len + total_suffix)
-            suffix_queries = att_2d_masks[:, suffix_slice, :].reshape(bsize, n_blocks, chunk_size, K)
+            suffix_queries = att_2d_masks[:, suffix_slice, :].reshape(bsize, n_blocks, chunk_size, K).clone()
             is_any_suffix = (key_positions_1d >= prefix_len) & (key_positions_1d < prefix_len + total_suffix)
             branch_ids = torch.arange(n_blocks, device=att_2d_masks.device)
             own_start = prefix_len + branch_ids * chunk_size
@@ -953,8 +1027,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
 
+        need_prefix_out = use_cfg and self.scale_head is not None
+
         def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
-            (_, suffix_out), _ = self.paligemma_with_expert.forward(
+            (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
                 position_ids=position_ids,
                 past_key_values=None,
@@ -962,11 +1038,18 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
             )
+            if need_prefix_out:
+                return prefix_out, suffix_out
             return suffix_out
 
-        suffix_out = self._apply_checkpoint(
+        fwd_result = self._apply_checkpoint(
             forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
         )
+
+        if need_prefix_out:
+            prefix_out, suffix_out = fwd_result
+        else:
+            suffix_out = fwd_result
 
         suffix_out = suffix_out.to(dtype=torch.float32)
 
@@ -974,11 +1057,52 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             return self.action_out_proj(suffix_out)
 
         if use_cfg:
-            suffix_out_4 = suffix_out.reshape(suffix_out.shape[0], n_blocks, chunk_size, -1)
+            B = suffix_out.shape[0]
+            suffix_out_4 = suffix_out.reshape(B, n_blocks, chunk_size, -1)
             v_all = self._apply_checkpoint(action_out_proj_func, suffix_out_4)
-            u_t_expanded = u_t.unsqueeze(1).expand(-1, n_blocks, -1, -1)  # [B, 4, chunk_size, action_dim]
-            loss_per_branch = F.mse_loss(u_t_expanded, v_all, reduction="none")
-            return loss_per_branch.mean(dim=1)
+
+            if self.scale_head is not None:
+                # Learned scale head: combine branches with predicted scales
+                # Pool prefix hidden states over valid tokens
+                prefix_out_f32 = prefix_out.to(dtype=torch.float32).detach()
+                mask = prefix_pad_masks.unsqueeze(-1)  # [B, prefix_len, 1]
+                pooled_prefix = (prefix_out_f32 * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
+
+                adarms_cond_f32 = adarms_cond.to(dtype=torch.float32)
+                scales = self.scale_head(pooled_prefix, adarms_cond_f32)  # [B, 3]
+
+                v_svp, v_sv, v_s, v_o = v_all.unbind(dim=1)
+                d_s = v_s - v_o          # state contribution
+                d_v = v_sv - v_s         # vision contribution
+                d_p = v_svp - v_sv       # prompt contribution
+
+                s_s = scales[:, 0:1, None]  # [B, 1, 1]
+                s_v = scales[:, 1:2, None]
+                s_p = scales[:, 2:3, None]
+                v_combined = v_o + s_s * d_s + s_v * d_v + s_p * d_p
+
+                # Monitoring stats (detached). Truncate to real action dim so these are
+                # comparable to the `loss` reported by PI05Policy (which truncates there).
+                with torch.no_grad():
+                    act_dim = self.config.output_features[ACTION].shape[0]
+                    u_trunc = u_t[..., :act_dim]
+                    v_trunc = v_all[..., :act_dim]
+                    u_exp = u_trunc.unsqueeze(1).expand(-1, n_blocks, -1, -1)
+                    self._last_baseline_loss = F.mse_loss(u_exp, v_trunc)  # scales=1.0 baseline
+                    self._last_branch_diffs = torch.stack([
+                        d_s[..., :act_dim].pow(2).mean().sqrt(),
+                        d_v[..., :act_dim].pow(2).mean().sqrt(),
+                        d_p[..., :act_dim].pow(2).mean().sqrt(),
+                    ])
+                self._last_scales = scales.detach()
+                self._last_time = time.detach()
+
+                return F.mse_loss(u_t, v_combined, reduction="none")
+            else:
+                # Original: average MSE over 4 branches
+                u_t_expanded = u_t.unsqueeze(1).expand(-1, n_blocks, -1, -1)
+                loss_per_branch = F.mse_loss(u_t_expanded, v_all, reduction="none")
+                return loss_per_branch.mean(dim=1)
         else:
             suffix_out = suffix_out[:, -chunk_size:]
             v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
@@ -1018,7 +1142,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
         self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
 
-        _, past_key_values = self.paligemma_with_expert.forward(
+        (prefix_hidden, _), past_key_values = self.paligemma_with_expert.forward(
             attention_mask=prefix_att_2d_masks_4d,
             position_ids=prefix_position_ids,
             past_key_values=None,
@@ -1051,6 +1175,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     getattr(self.config, "cfg_guidance_scale_state", 1.0),
                 ),
             }
+            # Pool prefix hidden states for the learned scale head
+            if self.scale_head is not None:
+                mask = prefix_pad_masks.unsqueeze(-1)  # [B, prefix_len, 1]
+                prefix_hidden_f32 = prefix_hidden.to(dtype=torch.float32)
+                cfg_info["pooled_prefix"] = (prefix_hidden_f32 * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
 
         x_t = noise
         for step in range(num_steps):
@@ -1189,9 +1318,16 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         # Branch order: 0=full(svp), 1=state+vision(sv), 2=state(s), 3=uncond(o)
         v_svp, v_sv, v_s, v_o = v_all.unbind(dim=1)
 
-        scale_v = cfg_info["scale_vision"]
-        scale_p = cfg_info["scale_prompt"]
-        scale_s = cfg_info["scale_state"]
+        if self.scale_head is not None and "pooled_prefix" in cfg_info:
+            pooled_prefix = cfg_info["pooled_prefix"]
+            scales = self.scale_head(pooled_prefix, adarms_cond.to(dtype=torch.float32))
+            scale_s = scales[:, 0:1, None]  # [B, 1, 1]
+            scale_v = scales[:, 1:2, None]
+            scale_p = scales[:, 2:3, None]
+        else:
+            scale_v = cfg_info["scale_vision"]
+            scale_p = cfg_info["scale_prompt"]
+            scale_s = cfg_info["scale_state"]
 
         return v_o + scale_s * (v_s - v_o) + scale_v * (v_sv - v_s) + scale_p * (v_svp - v_sv)
 
@@ -1269,6 +1405,12 @@ class PI05Policy(PreTrainedPolicy):
         # Skip device move if on meta device (from_pretrained handles it after loading weights)
         if not any(p.is_meta for p in self.model.parameters()):
             self.model.to(config.device)
+
+        # Freeze backbone when training only the scale head
+        if getattr(config, "train_scale_head_only", False):
+            if self.model.scale_head is None:
+                raise ValueError("train_scale_head_only=True requires cfg_scale_head_enabled=True")
+            self.model._freeze_for_scale_head_training()
 
         self.reset()
 
@@ -1377,32 +1519,51 @@ class PI05Policy(PreTrainedPolicy):
                 print(f"Remapped {remap_count} state dict keys")
 
             # Materialize meta tensors on the target device.
-            # NOTE: `to_empty` breaks two things set up by the original __init__:
+            # NOTE: `to_empty` breaks TWO things set up by the original __init__:
             #   (1) Weight tying (each parameter gets its own fresh allocation).
-            #   (2) Non-persistent buffers (e.g. RoPE `inv_freq`, vision `position_ids`)
-            #       — computed on meta so the post-to_empty tensors hold uninitialized
-            #       garbage (typically zeros).
-            # Fix (1) BEFORE load_state_dict so the checkpoint value flows into both
-            # sides of the tie; fix (2) AFTER load by re-running the standard formulas.
+            #   (2) Non-persistent buffers (e.g. RoPE inv_freq, vision position_ids —
+            #       these were computed on meta and now hold uninitialized garbage).
+            # We fix (1) before `load_state_dict` so the checkpoint value flows into
+            # both sides of the tie, and (2) after load.
             device = config.device if config.device else "cpu"
             model.to_empty(device=device)
 
-            # (1) Re-tie lm_head ↔ embed_tokens. PaliGemma saves only `lm_head.weight`
-            # (tied), so `embed_tokens.weight` is legitimately absent from the
-            # checkpoint. After this tie, load_state_dict's write to `lm_head.weight`
-            # also updates embed_tokens via shared memory.
+            # (1) Re-tie lm_head ↔ embed_tokens BEFORE load. HF's tie_weights does
+            # `lm_head.weight = embed_tokens.weight`, so afterwards both are the same
+            # Parameter. `load_state_dict` will copy the checkpoint's `lm_head.weight`
+            # value into that shared Parameter's memory, giving embed_tokens the real
+            # value "for free". (Doing this AFTER load would be wrong — it would
+            # rebind lm_head to embed_tokens' uninitialized memory.)
             try:
                 model.model.paligemma_with_expert.paligemma.tie_weights()
             except Exception as e:
                 print(f"Warning: tie_weights() failed: {e}")
 
-            # Use strict=False so the (expected) missing `embed_tokens.weight` doesn't error.
+            # Always use strict=False because PaliGemma saves tied weights only once
+            # (embed_tokens and scale_head keys are legitimately missing from checkpoint).
             missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=False)
-            # Filter the expected-missing key out of the report.
+
+            # embed_tokens.weight is legitimately "missing" but value is correct via tying.
             missing_keys = [k for k in missing_keys if "embed_tokens" not in k]
 
             # (2) Re-compute non-persistent buffers that to_empty() zeroed out.
             _reinit_non_persistent_buffers(model)
+
+            # Re-initialize scale head if its keys were missing (meta->to_empty gives garbage)
+            if getattr(config, "cfg_scale_head_enabled", False) and missing_keys:
+                head_missing = [k for k in missing_keys if "scale_head" in k]
+                non_head_missing = [k for k in missing_keys if "scale_head" not in k]
+                if head_missing:
+                    prefix_width = get_gemma_config(config.paligemma_variant).width
+                    time_width = get_gemma_config(config.action_expert_variant).width
+                    model.model.scale_head = CFGScaleHead(
+                        prefix_dim=prefix_width,
+                        time_dim=time_width,
+                        head_hidden_dim=getattr(config, "cfg_scale_head_hidden_dim", 256),
+                    ).to(device)
+                    print(f"Initialized scale head from scratch ({len(head_missing)} keys)")
+                    # Remove head keys from missing_keys for the report below
+                    missing_keys = non_head_missing
 
             if missing_keys:
                 print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
@@ -1486,7 +1647,9 @@ class PI05Policy(PreTrainedPolicy):
 
         return fixed_state_dict
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self):
+        if getattr(self.config, "train_scale_head_only", False) and self.model.scale_head is not None:
+            return self.model.scale_head.parameters()
         return self.parameters()
 
     def reset(self):
@@ -1643,6 +1806,30 @@ class PI05Policy(PreTrainedPolicy):
         loss_dict = {
             "loss_per_dim": losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
         }
+
+        # Scale head monitoring (compact): 3 mean scales + 3 t-slopes + 1 baseline + 3 branch diffs
+        if self.model.scale_head is not None and hasattr(self.model, "_last_scales"):
+            scales = self.model._last_scales  # [B, 3]
+            t = self.model._last_time  # [B]
+            loss_dict["scales/state_mean"] = scales[:, 0].mean().item()
+            loss_dict["scales/vision_mean"] = scales[:, 1].mean().item()
+            loss_dict["scales/prompt_mean"] = scales[:, 2].mean().item()
+
+            # Slope of scale w.r.t. timestep t: cov(scale, t) / var(t)
+            if t.numel() > 1:
+                t_c = t - t.mean()
+                var_t = t_c.pow(2).sum().clamp(min=1e-8)
+                s_c = scales - scales.mean(dim=0, keepdim=True)
+                slopes = (s_c * t_c.unsqueeze(-1)).sum(dim=0) / var_t
+                loss_dict["scales/state_slope_t"] = slopes[0].item()
+                loss_dict["scales/vision_slope_t"] = slopes[1].item()
+                loss_dict["scales/prompt_slope_t"] = slopes[2].item()
+
+            loss_dict["cfg/loss_baseline_fixed_1.0"] = self.model._last_baseline_loss.item()
+            diffs = self.model._last_branch_diffs
+            loss_dict["cfg/branch_diff_state"] = diffs[0].item()
+            loss_dict["cfg/branch_diff_vision"] = diffs[1].item()
+            loss_dict["cfg/branch_diff_prompt"] = diffs[2].item()
 
         if reduction == "none":
             # Return per-sample losses (B,) by averaging over time and action dims

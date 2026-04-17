@@ -89,6 +89,11 @@ class PI05Config(PreTrainedConfig):
     cfg_enabled_inference: bool = False  # Enable 4-way CFG during inference
     debug_save_attn_mask: bool = False  # If True, save last att_2d_masks to model._debug_attn_2d_masks (for tests/viz)
 
+    # Learned guidance scale head: predicts per-sample, per-timestep (s_state, s_vision, s_prompt)
+    cfg_scale_head_enabled: bool = False  # Replace fixed CFG scales with a learned MLP head
+    cfg_scale_head_hidden_dim: int = 256  # Hidden dimension of the scale head MLP
+    train_scale_head_only: bool = False  # Freeze entire model, train only the scale head
+
     # Optimizer settings: see openpi `AdamW`
     optimizer_lr: float = 2.5e-5  # see openpi `CosineDecaySchedule: peak_lr`
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
@@ -122,6 +127,12 @@ class PI05Config(PreTrainedConfig):
 
         if self.dtype not in ["bfloat16", "float32"]:
             raise ValueError(f"Invalid dtype: {self.dtype}")
+
+        if self.cfg_scale_head_enabled and not self.cfg_enabled:
+            raise ValueError("cfg_scale_head_enabled requires cfg_enabled=True")
+
+        if self.train_scale_head_only and not self.cfg_scale_head_enabled:
+            raise ValueError("train_scale_head_only requires cfg_scale_head_enabled=True")
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""
