@@ -177,3 +177,6 @@ outputs/
 *.urdf
 *.xml
 *.part
+
+# Local dev scripts (not tracked in this fork)
+scripts/
