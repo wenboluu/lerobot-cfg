@@ -108,6 +108,88 @@ def _find_prompt_state_lengths_from_tokens(
     return prompt_lens, state_lens
 
 
+# 8-way CFG over the power set of {state, vision, prompt}. Branches are ordered
+# from most-conditioned to least-conditioned; indices here are referenced by the
+# Shapley weight matrix below.
+CFG_BRANCH_SPECS: tuple[tuple[str, tuple[bool, bool, bool], str], ...] = (
+    ("v_svp", (True, True, True), "state+vision+prompt"),   # 0
+    ("v_sv",  (True, True, False), "state+vision"),         # 1
+    ("v_sp",  (True, False, True), "state+prompt"),         # 2
+    ("v_vp",  (False, True, True), "vision+prompt"),        # 3
+    ("v_s",   (True, False, False), "state"),               # 4
+    ("v_v",   (False, True, False), "vision"),              # 5
+    ("v_p",   (False, False, True), "prompt"),              # 6
+    ("v_o",   (False, False, False), "unconditional"),      # 7
+)
+CFG_NUM_BRANCHES = len(CFG_BRANCH_SPECS)
+
+
+# Shapley weights for attributing velocity-prediction contribution to each modality.
+# For n=3 modalities, weight of a marginal (v_{S∪M} − v_S) is |S|!(n−|S|−1)!/n! —
+# i.e. 1/3 when |S|∈{0,2} and 1/6 when |S|=1. Summing across all 6 orderings gives
+# the Shapley value for modality M as a fixed linear combination of the 8 branches.
+#
+# Rows correspond to (state, vision, prompt); columns match CFG_BRANCH_SPECS order:
+#   [v_svp, v_sv, v_sp, v_vp, v_s, v_v, v_p, v_o]
+#
+# Efficiency: v_o + φ_state + φ_vision + φ_prompt == v_svp (verified by summing cols).
+_SHAPLEY_PHI_WEIGHTS: tuple[tuple[float, ...], ...] = (
+    (1 / 3, 1 / 6, 1 / 6, -1 / 3, 1 / 3, -1 / 6, -1 / 6, -1 / 3),  # φ_state
+    (1 / 3, 1 / 6, -1 / 3, 1 / 6, -1 / 6, 1 / 3, -1 / 6, -1 / 3),  # φ_vision
+    (1 / 3, -1 / 3, 1 / 6, 1 / 6, -1 / 6, -1 / 6, 1 / 3, -1 / 3),  # φ_prompt
+)
+
+
+def _build_cfg_branch_drop_prefix_masks(
+    prefix_len: int, prefix_lang_start: int, prompt_lens: Tensor
+) -> Tensor:
+    """Return per-branch prefix key drop masks for 8-way CFG.
+
+    Args:
+        prefix_len: total prefix length (vision + language slots).
+        prefix_lang_start: index where language tokens begin in the prefix.
+        prompt_lens: [B] number of prompt tokens before the "State: " marker.
+
+    Returns:
+        Tensor[B, CFG_NUM_BRANCHES, prefix_len] where True means the branch must not
+        attend to that prefix key.
+    """
+    batch_size = prompt_lens.shape[0]
+    device = prompt_lens.device
+    key_pos = torch.arange(prefix_len, device=device)[None, :]
+    prompt_end = prefix_lang_start + prompt_lens
+
+    prompt_key_mask = (key_pos >= prefix_lang_start) & (key_pos < prompt_end[:, None])
+    vision_key_mask = (key_pos < prefix_lang_start).expand(batch_size, -1)
+    state_key_mask = key_pos >= prompt_end[:, None]
+    modality_masks = (state_key_mask, vision_key_mask, prompt_key_mask)
+
+    drop_masks = []
+    for _, keep_modalities, _ in CFG_BRANCH_SPECS:
+        drop = torch.zeros((batch_size, prefix_len), dtype=torch.bool, device=device)
+        for keep, mask in zip(keep_modalities, modality_masks, strict=True):
+            if not keep:
+                drop |= mask
+        drop_masks.append(drop)
+    return torch.stack(drop_masks, dim=1)
+
+
+def _shapley_phi(v_all: Tensor) -> Tensor:
+    """Compute per-modality Shapley velocity contributions.
+
+    Args:
+        v_all: [B, CFG_NUM_BRANCHES, chunk_size, action_dim] branch velocities.
+
+    Returns:
+        phi: [B, 3, chunk_size, action_dim] Shapley contributions for
+             (state, vision, prompt) in that order.
+    """
+    # Build weight matrix on v_all's device/dtype once per call (tiny).
+    w = torch.tensor(_SHAPLEY_PHI_WEIGHTS, dtype=v_all.dtype, device=v_all.device)
+    # einsum: [modality, branch] x [B, branch, T, D] -> [B, modality, T, D]
+    return torch.einsum("mi,bitd->bmtd", w, v_all)
+
+
 class ActionSelectKwargs(TypedDict, total=False):
     inference_delay: int | None
     prev_chunk_left_over: Tensor | None
@@ -963,8 +1045,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         prefix_lang_start = prefix_len - num_lang_tokens
 
         if use_cfg:
-            # 4-way CFG: duplicate suffix into four branches (full, state+vision, state only, uncond)
-            n_blocks = 4
+            # 8-way CFG: duplicate suffix across all subsets of {state, vision, prompt}.
+            n_blocks = CFG_NUM_BRANCHES
             suffix_embs = torch.cat([suffix_embs] * n_blocks, dim=1)
             suffix_pad_masks = torch.cat([suffix_pad_masks] * n_blocks, dim=1)
             suffix_att_masks = torch.cat([suffix_att_masks] * n_blocks, dim=1)
@@ -978,13 +1060,6 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             bsize = tokens.shape[0]
             K = att_2d_masks.shape[-1]
             key_positions_1d = torch.arange(K, device=att_2d_masks.device, dtype=torch.long)
-            key_positions_bc = key_positions_1d[None, :]  # [1, K] for broadcasting with [B, 1]
-            prompt_end = prefix_lang_start + prompt_lens  # [B]
-            prefix_mask = (key_positions_bc < prefix_len).expand(bsize, -1)  # [B, K], all prefix keys (vision + prompt)
-            # prompt_mask: True for prompt (task text) keys; [B, K]
-            prompt_mask = (key_positions_bc >= prefix_lang_start) & (key_positions_bc < prompt_end[:, None])
-            # vision_drop: True for vision keys; [B, K]
-            vision_drop = (key_positions_bc < prefix_lang_start).expand(bsize, -1)
 
             # Isolate suffix queries and restrict each branch to its own suffix + prefix only.
             # Clone so that in-place updates below don't alias att_2d_masks (otherwise the final
@@ -998,18 +1073,16 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             own_end = own_start + chunk_size
             own_suffix = (key_positions_1d[None, :] >= own_start[:, None]) & (
                 key_positions_1d[None, :] < own_end[:, None]
-            )  # [4, K]
+            )  # [n_blocks, K]
             suffix_queries &= (~is_any_suffix | own_suffix)[None, :, None, :]
 
-            # Branch-specific prefix drops (what each branch cannot attend to):
-            #   0: full           — no drop
-            #   1: state+vision   — drop prompt
-            #   2: state only     — drop vision + prompt
-            #   3: unconditional  — drop all prefix (vision + prompt)
-            no_drop = torch.zeros_like(prompt_mask)
-            branch_drop = torch.stack(
-                [no_drop, prompt_mask, vision_drop | prompt_mask, prefix_mask], dim=1
-            )  # [B, 4, K]
+            # 8-way branch-specific prefix drops (see CFG_BRANCH_SPECS ordering).
+            # Helper returns [B, n_blocks, prefix_len]; pad to [B, n_blocks, K] with False
+            # so suffix columns aren't affected by the prefix-drop mask.
+            prefix_drop = _build_cfg_branch_drop_prefix_masks(
+                prefix_len=prefix_len, prefix_lang_start=prefix_lang_start, prompt_lens=prompt_lens
+            )  # [B, n_blocks, prefix_len]
+            branch_drop = F.pad(prefix_drop, (0, K - prefix_len))  # [B, n_blocks, K]
             suffix_queries &= ~branch_drop[:, :, None, :]
 
             att_2d_masks[:, suffix_slice, :] = suffix_queries.reshape(bsize, total_suffix, K)
@@ -1062,8 +1135,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             v_all = self._apply_checkpoint(action_out_proj_func, suffix_out_4)
 
             if self.scale_head is not None:
-                # Learned scale head: combine branches with predicted scales
-                # Pool prefix hidden states over valid tokens
+                # Learned scale head + Shapley composition.
+                # Pool prefix hidden states over valid tokens for head input.
                 prefix_out_f32 = prefix_out.to(dtype=torch.float32).detach()
                 mask = prefix_pad_masks.unsqueeze(-1)  # [B, prefix_len, 1]
                 pooled_prefix = (prefix_out_f32 * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
@@ -1071,15 +1144,12 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 adarms_cond_f32 = adarms_cond.to(dtype=torch.float32)
                 scales = self.scale_head(pooled_prefix, adarms_cond_f32)  # [B, 3]
 
-                v_svp, v_sv, v_s, v_o = v_all.unbind(dim=1)
-                d_s = v_s - v_o          # state contribution
-                d_v = v_sv - v_s         # vision contribution
-                d_p = v_svp - v_sv       # prompt contribution
-
-                s_s = scales[:, 0:1, None]  # [B, 1, 1]
-                s_v = scales[:, 1:2, None]
-                s_p = scales[:, 2:3, None]
-                v_combined = v_o + s_s * d_s + s_v * d_v + s_p * d_p
+                # Shapley composition: v = v_o + Σ_M s_M · φ_M.
+                # v_o is branch index 7 in CFG_BRANCH_SPECS.
+                phi = _shapley_phi(v_all)  # [B, 3, chunk, action_dim] — (state, vision, prompt)
+                v_o = v_all[:, 7]
+                s = scales[:, :, None, None]  # [B, 3, 1, 1] for broadcast
+                v_combined = v_o + (s * phi).sum(dim=1)
 
                 # Monitoring stats (detached). Truncate to real action dim so these are
                 # comparable to the `loss` reported by PI05Policy (which truncates there).
@@ -1088,18 +1158,21 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     u_trunc = u_t[..., :act_dim]
                     v_trunc = v_all[..., :act_dim]
                     u_exp = u_trunc.unsqueeze(1).expand(-1, n_blocks, -1, -1)
-                    self._last_baseline_loss = F.mse_loss(u_exp, v_trunc)  # scales=1.0 baseline
+                    self._last_baseline_loss = F.mse_loss(u_exp, v_trunc)  # 8-branch avg MSE
+                    # Per-modality Shapley RMS magnitude (truncated to real action dims)
+                    phi_trunc = phi[..., :act_dim]
                     self._last_branch_diffs = torch.stack([
-                        d_s[..., :act_dim].pow(2).mean().sqrt(),
-                        d_v[..., :act_dim].pow(2).mean().sqrt(),
-                        d_p[..., :act_dim].pow(2).mean().sqrt(),
+                        phi_trunc[:, 0].pow(2).mean().sqrt(),
+                        phi_trunc[:, 1].pow(2).mean().sqrt(),
+                        phi_trunc[:, 2].pow(2).mean().sqrt(),
                     ])
                 self._last_scales = scales.detach()
                 self._last_time = time.detach()
 
                 return F.mse_loss(u_t, v_combined, reduction="none")
             else:
-                # Original: average MSE over 4 branches
+                # No scale head: average MSE over all 8 branches (same objective as the
+                # 8-way CFG checkpoint was trained with).
                 u_t_expanded = u_t.unsqueeze(1).expand(-1, n_blocks, -1, -1)
                 loss_per_branch = F.mse_loss(u_t_expanded, v_all, reduction="none")
                 return loss_per_branch.mean(dim=1)
@@ -1249,35 +1322,28 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         batch_size = prefix_pad_masks.shape[0]
         prefix_len = prefix_pad_masks.shape[1]
         device = x_t.device
-        n_blocks = 4
+        n_blocks = CFG_NUM_BRANCHES
 
         prefix_lang_start = cfg_info["prefix_lang_start"]
         prompt_lens = cfg_info["prompt_lens"]
-        prompt_end = prefix_lang_start + prompt_lens  # [B]
 
         suffix_embs_cfg = torch.cat([suffix_embs] * n_blocks, dim=1)
         suffix_pad_masks_cfg = torch.cat([suffix_pad_masks] * n_blocks, dim=1)
         suffix_att_masks_cfg = torch.cat([suffix_att_masks] * n_blocks, dim=1)
         total_suffix = n_blocks * chunk_size
 
-        # Build prefix attention: [B, total_suffix, prefix_len]
-        # Start with full prefix visibility, then apply per-branch drops
+        # Build prefix attention: [B, total_suffix, prefix_len].
+        # Start with full prefix visibility, then apply per-branch drops.
         prefix_pad_2d = prefix_pad_masks[:, None, :].expand(batch_size, total_suffix, prefix_len).clone()
-
-        key_pos = torch.arange(prefix_len, device=device)[None, :]  # [1, prefix_len]
-        prompt_key_mask = (key_pos >= prefix_lang_start) & (key_pos < prompt_end[:, None])  # [B, prefix_len]
-        vision_key_mask = (key_pos < prefix_lang_start).expand(batch_size, -1)  # [B, prefix_len]
-
-        # Branch 0 (full, v_svp): no drop — keep prefix_pad_2d as-is
-        # Branch 1 (state+vision, v_sv): drop prompt keys
-        b1_start, b1_end = chunk_size, 2 * chunk_size
-        prefix_pad_2d[:, b1_start:b1_end, :] &= ~prompt_key_mask[:, None, :]
-        # Branch 2 (state only, v_s): drop vision + prompt keys
-        b2_start, b2_end = 2 * chunk_size, 3 * chunk_size
-        prefix_pad_2d[:, b2_start:b2_end, :] &= ~(vision_key_mask | prompt_key_mask)[:, None, :]
-        # Branch 3 (unconditional, v_o): drop all prefix (no conditioning)
-        b3_start, b3_end = 3 * chunk_size, 4 * chunk_size
-        prefix_pad_2d[:, b3_start:b3_end, :] = False
+        # [B, n_blocks, prefix_len] — True where branch b cannot attend to prefix key p.
+        branch_drop = _build_cfg_branch_drop_prefix_masks(
+            prefix_len=prefix_len, prefix_lang_start=prefix_lang_start, prompt_lens=prompt_lens
+        )
+        # Broadcast branch mask across the chunk_size suffix queries in each block.
+        block_drop = branch_drop.unsqueeze(2).expand(-1, -1, chunk_size, -1).reshape(
+            batch_size, total_suffix, prefix_len
+        )
+        prefix_pad_2d &= ~block_drop
 
         # Build suffix-to-suffix attention, then restrict cross-branch attention
         suffix_att_2d = make_att_2d_masks(suffix_pad_masks_cfg, suffix_att_masks_cfg)
@@ -1312,24 +1378,26 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         )
 
         suffix_out = outputs_embeds[1].to(dtype=torch.float32)
-        suffix_out_4 = suffix_out.reshape(batch_size, n_blocks, chunk_size, -1)
-        v_all = self.action_out_proj(suffix_out_4)  # [B, 4, chunk_size, action_dim]
+        suffix_out_blocks = suffix_out.reshape(batch_size, n_blocks, chunk_size, -1)
+        v_all = self.action_out_proj(suffix_out_blocks)  # [B, n_blocks, chunk_size, action_dim]
 
-        # Branch order: 0=full(svp), 1=state+vision(sv), 2=state(s), 3=uncond(o)
-        v_svp, v_sv, v_s, v_o = v_all.unbind(dim=1)
+        # Shapley composition: v = v_o + s_state·φ_state + s_vision·φ_vision + s_prompt·φ_prompt.
+        # v_o is branch index 7 in CFG_BRANCH_SPECS.
+        phi = _shapley_phi(v_all)  # [B, 3, chunk, action_dim]
+        v_o = v_all[:, 7]
 
         if self.scale_head is not None and "pooled_prefix" in cfg_info:
             pooled_prefix = cfg_info["pooled_prefix"]
-            scales = self.scale_head(pooled_prefix, adarms_cond.to(dtype=torch.float32))
-            scale_s = scales[:, 0:1, None]  # [B, 1, 1]
-            scale_v = scales[:, 1:2, None]
-            scale_p = scales[:, 2:3, None]
+            scales = self.scale_head(pooled_prefix, adarms_cond.to(dtype=torch.float32))  # [B, 3]
         else:
-            scale_v = cfg_info["scale_vision"]
-            scale_p = cfg_info["scale_prompt"]
-            scale_s = cfg_info["scale_state"]
+            # Fallback: fixed scalar scales for (state, vision, prompt) from cfg_info.
+            scales = torch.tensor(
+                [cfg_info["scale_state"], cfg_info["scale_vision"], cfg_info["scale_prompt"]],
+                dtype=torch.float32, device=v_all.device,
+            ).unsqueeze(0).expand(batch_size, -1)
 
-        return v_o + scale_s * (v_s - v_o) + scale_v * (v_sv - v_s) + scale_p * (v_svp - v_sv)
+        s = scales[:, :, None, None]  # [B, 3, 1, 1] for broadcast
+        return v_o + (s * phi).sum(dim=1)
 
     def _denoise_step_single(
         self,
