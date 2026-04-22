@@ -747,17 +747,28 @@ def _reinit_position_ids(buf: Tensor) -> None:
 
 
 class CFGScaleHead(nn.Module):
-    """Predicts per-sample, per-timestep guidance scales for 4-way CFG.
+    """Predicts per-sample, per-timestep guidance scales from branch-velocity signals.
 
-    Input: pooled VLM prefix hidden states + timestep embedding.
+    Input: pooled per-modality branch-velocity differences + timestep embedding.
+      - d_s = (v_s  − v_o).mean(chunk) — "state-alone shifts velocity by ..."
+      - d_v = (v_v  − v_o).mean(chunk) — "vision-alone shifts velocity by ..."
+      - d_p = (v_p  − v_o).mean(chunk) — "prompt-alone shifts velocity by ..."
+      - v_o_pool = v_o.mean(chunk)     — "unconditional baseline velocity summary"
+    These are **architecturally modality-separated** via CFG attention masks —
+    unlike last-layer prefix features (which are fully entangled after the VLM's
+    self-attention stack), each v_M is the model's learned prediction under
+    exactly one modality being attended to, and is therefore a clean
+    per-modality signal.
+
     Output: 3 positive scales (state, vision, prompt) via softplus.
     Initialized so output ≈ 1.0 (identity behavior).
     """
 
-    def __init__(self, prefix_dim: int, time_dim: int, head_hidden_dim: int = 256):
+    def __init__(self, action_dim: int, time_dim: int, head_hidden_dim: int = 256):
         super().__init__()
-        # Project prefix and timestep to a common hidden_dim, then concat
-        self.prefix_proj = nn.Linear(prefix_dim, head_hidden_dim)
+        # 4 vectors (d_s, d_v, d_p, v_o_pool), each [action_dim]
+        branch_feat_dim = 4 * action_dim
+        self.branch_proj = nn.Linear(branch_feat_dim, head_hidden_dim)
         self.time_proj = nn.Linear(time_dim, head_hidden_dim)
         self.mlp = nn.Sequential(
             nn.Linear(head_hidden_dim * 2, head_hidden_dim),
@@ -767,23 +778,42 @@ class CFGScaleHead(nn.Module):
             nn.Linear(head_hidden_dim, 3),
         )
         # Init final layer with small weights so initial output ≈ softplus(bias) ≈ 1.0,
-        # but non-zero weights so gradients flow through upstream layers from step 1.
         # log(e - 1) ≈ 0.5414 makes softplus(bias) = 1.0.
         nn.init.normal_(self.mlp[-1].weight, std=1e-4)
         nn.init.constant_(self.mlp[-1].bias, math.log(math.e - 1))
 
-    def forward(self, pooled_prefix: Tensor, timestep_emb: Tensor) -> Tensor:
+    def forward(self, branch_feats: Tensor, timestep_emb: Tensor) -> Tensor:
         """
         Args:
-            pooled_prefix: [B, prefix_dim] mean-pooled VLM prefix hidden states (detached)
-            timestep_emb: [B, time_dim] from time MLP (adarms_cond)
+            branch_feats: [B, 4*action_dim] concat of (d_s, d_v, d_p, v_o_pool).
+            timestep_emb: [B, time_dim] from time MLP (adarms_cond).
         Returns:
-            scales: [B, 3] positive values (state, vision, prompt)
+            scales: [B, 3] positive values (state, vision, prompt).
         """
-        p = self.prefix_proj(pooled_prefix)
+        b = self.branch_proj(branch_feats)
         t = self.time_proj(timestep_emb)
-        x = torch.cat([p, t], dim=-1)
+        x = torch.cat([b, t], dim=-1)
         return F.softplus(self.mlp(x))
+
+
+def _build_branch_feats(v_all: Tensor) -> Tensor:
+    """Construct scale-head input from 8-way CFG branch velocities.
+
+    v_all: [B, 8, chunk, action_dim]. Branch order per CFG_BRANCH_SPECS:
+      0=v_svp, 1=v_sv, 2=v_sp, 3=v_vp, 4=v_s, 5=v_v, 6=v_p, 7=v_o.
+
+    Returns: [B, 4*action_dim] concat of (d_s, d_v, d_p, v_o_pool), each pooled
+    over chunk_size.
+    """
+    v_s = v_all[:, 4]
+    v_v = v_all[:, 5]
+    v_p = v_all[:, 6]
+    v_o = v_all[:, 7]
+    d_s = (v_s - v_o).mean(dim=1)      # [B, action_dim]
+    d_v = (v_v - v_o).mean(dim=1)
+    d_p = (v_p - v_o).mean(dim=1)
+    v_o_pool = v_o.mean(dim=1)
+    return torch.cat([d_s, d_v, d_p, v_o_pool], dim=-1)  # [B, 4*action_dim]
 
 
 class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
@@ -822,7 +852,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.scale_head = None
         if getattr(config, "cfg_scale_head_enabled", False):
             self.scale_head = CFGScaleHead(
-                prefix_dim=paligemma_config.width,
+                action_dim=config.max_action_dim,
                 time_dim=action_expert_config.width,
                 head_hidden_dim=getattr(config, "cfg_scale_head_hidden_dim", 256),
             )
@@ -1100,10 +1130,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
 
-        need_prefix_out = use_cfg and self.scale_head is not None
-
         def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
-            (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
+            (_, suffix_out), _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
                 position_ids=position_ids,
                 past_key_values=None,
@@ -1111,18 +1139,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
             )
-            if need_prefix_out:
-                return prefix_out, suffix_out
             return suffix_out
 
-        fwd_result = self._apply_checkpoint(
+        suffix_out = self._apply_checkpoint(
             forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
         )
-
-        if need_prefix_out:
-            prefix_out, suffix_out = fwd_result
-        else:
-            suffix_out = fwd_result
 
         suffix_out = suffix_out.to(dtype=torch.float32)
 
@@ -1136,13 +1157,12 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
             if self.scale_head is not None:
                 # Learned scale head + Shapley composition.
-                # Pool prefix hidden states over valid tokens for head input.
-                prefix_out_f32 = prefix_out.to(dtype=torch.float32).detach()
-                mask = prefix_pad_masks.unsqueeze(-1)  # [B, prefix_len, 1]
-                pooled_prefix = (prefix_out_f32 * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
-
+                # Head input = branch-velocity differences, which are architecturally
+                # modality-separated (each v_M came from a forward where ONLY M was
+                # attended). Pool over chunk → [B, 4*action_dim] concat of (d_s, d_v, d_p, v_o).
+                branch_feats = _build_branch_feats(v_all).detach()  # detach: backbone frozen
                 adarms_cond_f32 = adarms_cond.to(dtype=torch.float32)
-                scales = self.scale_head(pooled_prefix, adarms_cond_f32)  # [B, 3]
+                scales = self.scale_head(branch_feats, adarms_cond_f32)  # [B, 3]
 
                 # Shapley composition: v = v_o + Σ_M s_M · φ_M.
                 # v_o is branch index 7 in CFG_BRANCH_SPECS.
@@ -1215,7 +1235,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
         self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
 
-        (prefix_hidden, _), past_key_values = self.paligemma_with_expert.forward(
+        _, past_key_values = self.paligemma_with_expert.forward(
             attention_mask=prefix_att_2d_masks_4d,
             position_ids=prefix_position_ids,
             past_key_values=None,
@@ -1248,11 +1268,6 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                     getattr(self.config, "cfg_guidance_scale_state", 1.0),
                 ),
             }
-            # Pool prefix hidden states for the learned scale head
-            if self.scale_head is not None:
-                mask = prefix_pad_masks.unsqueeze(-1)  # [B, prefix_len, 1]
-                prefix_hidden_f32 = prefix_hidden.to(dtype=torch.float32)
-                cfg_info["pooled_prefix"] = (prefix_hidden_f32 * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1)
 
         x_t = noise
         for step in range(num_steps):
@@ -1386,9 +1401,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         phi = _shapley_phi(v_all)  # [B, 3, chunk, action_dim]
         v_o = v_all[:, 7]
 
-        if self.scale_head is not None and "pooled_prefix" in cfg_info:
-            pooled_prefix = cfg_info["pooled_prefix"]
-            scales = self.scale_head(pooled_prefix, adarms_cond.to(dtype=torch.float32))  # [B, 3]
+        if self.scale_head is not None:
+            # Head input from branch velocities (modality-separated by attention mask).
+            branch_feats = _build_branch_feats(v_all)
+            scales = self.scale_head(branch_feats, adarms_cond.to(dtype=torch.float32))  # [B, 3]
         else:
             # Fallback: fixed scalar scales for (state, vision, prompt) from cfg_info.
             scales = torch.tensor(
@@ -1622,10 +1638,9 @@ class PI05Policy(PreTrainedPolicy):
                 head_missing = [k for k in missing_keys if "scale_head" in k]
                 non_head_missing = [k for k in missing_keys if "scale_head" not in k]
                 if head_missing:
-                    prefix_width = get_gemma_config(config.paligemma_variant).width
                     time_width = get_gemma_config(config.action_expert_variant).width
                     model.model.scale_head = CFGScaleHead(
-                        prefix_dim=prefix_width,
+                        action_dim=config.max_action_dim,
                         time_dim=time_width,
                         head_hidden_dim=getattr(config, "cfg_scale_head_hidden_dim", 256),
                     ).to(device)
