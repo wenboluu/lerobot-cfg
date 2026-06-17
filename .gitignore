@@ -166,6 +166,7 @@ wandb/
 # Data folders
 data/
 outputs/
+temp_repos/
 
 # Translations
 *.mo
@@ -177,6 +178,3 @@ outputs/
 *.urdf
 *.xml
 *.part
-
-# Local dev scripts (not tracked in this fork)
-scripts/

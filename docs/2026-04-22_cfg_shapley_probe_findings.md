@@ -38,7 +38,7 @@ and interpolation intensity α ∈ {0, 1/6, 2/6, …, 1}:
 Grid: `7 α × 9 t × 3 modalities × 3 seeds × 128 samples` ≈ 70k forward passes.
 Seeds use disjoint frame offsets so samples are independent across seeds.
 
-Checkpoint probed: `outputs/train/pi05_libero_8way_cfg_2026-03-19_1322/checkpoints/last`
+Checkpoint probed: `outputs/train/2026-03-19_1322_pi05_libero_8way_cfg/checkpoints/last`
 (8-way CFG base, **no learned scale head** — this isolates whether Shapley
 itself is attributable before we layer a head on top).
 
@@ -155,4 +155,4 @@ baseline Shapley already produces it implicitly via the fixed φ weights.
 - Script: `scripts/analysis/probe_cfg_shapley.py`
 - Raw grid: `/scratch/wl2707/probe_grid_libero_spatial.json`
 - Suite stats cache: `/scratch/wl2707/.cache/libero_suite_stats/libero_spatial.pt`
-- Checkpoint: `outputs/train/pi05_libero_8way_cfg_2026-03-19_1322/checkpoints/last/pretrained_model`
+- Checkpoint: `outputs/train/2026-03-19_1322_pi05_libero_8way_cfg/checkpoints/last/pretrained_model`

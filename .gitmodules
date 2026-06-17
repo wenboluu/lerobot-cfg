@@ -1,0 +1,4 @@
+[submodule "external/vla-evaluation-harness"]
+	path = external/vla-evaluation-harness
+	url = git@github.com:wenboluu/vla-evaluation-harness-lerobot.git
+	branch = main

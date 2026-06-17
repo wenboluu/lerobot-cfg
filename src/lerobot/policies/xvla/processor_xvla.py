@@ -487,36 +487,45 @@ class XVLARotation6DToAxisAngleProcessorStep(ProcessorStep):
     expected_action_dim: int = 10
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
-        """Convert 6D rotation to axis-angle in action."""
+        """Convert 6D rotation to axis-angle in action.
+
+        Handles both (B, D) and (B, T, D) action shapes — server side
+        ``predict_action_chunk`` returns chunked actions (B, T, A), so we
+        flatten leading dims to 2D, run the conversion, then restore.
+        """
         new_transition = transition.copy()
         action = new_transition.get(TransitionKey.ACTION)
 
         if action is None or not isinstance(action, torch.Tensor):
             return new_transition
 
-        # Convert to numpy for processing
         device = action.device
         dtype = action.dtype
         action_np = action.cpu().numpy()
 
-        # Extract components
-        # action shape: (B, D) where D >= 10
-        target_eef = action_np[:, :3]  # (B, 3)
-        rotation_6d = action_np[:, 3:9]  # (B, 6)
-        target_act = action_np[:, 9:10]  # (B, 1)
+        # Flatten leading dims so the rest of the logic can stay 2D-only.
+        leading_shape = action_np.shape[:-1]      # e.g. (B,) or (B, T)
+        last_dim = action_np.shape[-1]
+        action_np = action_np.reshape(-1, last_dim)  # (N, D)
+
+        # action shape: (N, D) where D >= 10
+        target_eef = action_np[:, :3]  # (N, 3)
+        rotation_6d = action_np[:, 3:9]  # (N, 6)
+        target_act = action_np[:, 9:10]  # (N, 1)
 
         # Convert 6D rotation to axis-angle
-        target_axis = rotate6d_to_axis_angle(rotation_6d)  # (B, 3)
+        target_axis = rotate6d_to_axis_angle(rotation_6d)  # (N, 3)
 
         # Concatenate: [eef (3), axis_angle (3), gripper (1)] = 7D
-        action_np = np.concatenate([target_eef, target_axis, target_act], axis=-1)
+        action_np = np.concatenate([target_eef, target_axis, target_act], axis=-1)  # (N, 7)
 
         # Convert gripper action to -1 or 1
         action_np[:, -1] = np.where(action_np[:, -1] > 0.5, 1.0, -1.0)
 
-        # Convert back to tensor
-        action = torch.from_numpy(action_np).to(device=device, dtype=dtype)
+        # Restore the leading dims (e.g. back to (B, T, 7))
+        action_np = action_np.reshape(*leading_shape, 7)
 
+        action = torch.from_numpy(action_np).to(device=device, dtype=dtype)
         new_transition[TransitionKey.ACTION] = action
         return new_transition
 

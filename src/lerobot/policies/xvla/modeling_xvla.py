@@ -440,8 +440,14 @@ class XVLAPolicy(PreTrainedPolicy):
 
         # step 1: load config
         # TODO: jadechoghari, fix this
-        if config is None:
-            config = PreTrainedConfig.from_pretrained(
+        # WORKAROUND: load the saved ckpt config and use it as the architecture
+        # base, then layer the CLI-passed config's non-default ablation knobs
+        # on top.  Without this, the CLI's draccus-built XVLAConfig defaults
+        # (empty florence_config, default hidden_size/chunk_size/etc.) override
+        # the ckpt's architecture and produce a state_dict size mismatch.
+        cli_config = config
+        if cli_config is None or not getattr(cli_config, "florence_config", None):
+            saved_cfg = PreTrainedConfig.from_pretrained(
                 pretrained_name_or_path=pretrained_name_or_path,
                 force_download=force_download,
                 resume_download=resume_download,
@@ -452,6 +458,22 @@ class XVLAPolicy(PreTrainedPolicy):
                 revision=revision,
                 **kwargs,
             )
+            if cli_config is None:
+                config = saved_cfg
+            else:
+                # Keep ckpt's architecture; overlay only the explicit ablation
+                # knob(s) the caller set on the CLI config.
+                for field_name in ("use_proprio",):
+                    cli_val = getattr(cli_config, field_name, None)
+                    if cli_val is not None:
+                        setattr(saved_cfg, field_name, cli_val)
+                # Preserve CLI-supplied input/output features (parsed from dataset)
+                # so the policy can normalize the right things.
+                for field_name in ("input_features", "output_features"):
+                    cli_val = getattr(cli_config, field_name, None)
+                    if cli_val:
+                        setattr(saved_cfg, field_name, cli_val)
+                config = saved_cfg
 
         model_id = str(pretrained_name_or_path)
         instance = cls(config, **kwargs)

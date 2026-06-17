@@ -816,6 +816,102 @@ def _build_branch_feats(v_all: Tensor) -> Tensor:
     return torch.cat([d_s, d_v, d_p, v_o_pool], dim=-1)  # [B, 4*action_dim]
 
 
+class CFGScaleInChunkHead(nn.Module):
+    """Predict (s_state, s_vision, s_prompt) as extra suffix tokens in the 8-way CFG chunk.
+
+    Architecture:
+      - 3 learnable query embeddings of shape [expert_width], one per modality.
+      - Appended once (not per branch) to the end of the 8-way CFG suffix.
+      - Attention rules (enforced in model forward / denoise step):
+          * scale → prefix:      allowed (full, no branch drop)
+          * scale → scale:       allowed (mutual, 3×3 full) — so the 3 scales
+                                 can coordinate
+          * scale → action:      blocked
+          * action → scale:      blocked (velocity computation unaffected)
+      - The expert's output hidden states at the 3 scale positions are projected
+        by a per-modality Linear → scalar → softplus, so each scale is
+        architecturally a function only of (prefix, other scale queries).
+
+    Init: final Linear weight=0, bias=log(e − 1) → softplus(bias)=1.0 so every
+    scale starts at identity (composition reduces to v_svp).
+    """
+
+    def __init__(self, width: int):
+        super().__init__()
+        # 3 independent learnable query embeddings. Small init so they're
+        # meaningful queries (not zero) but don't dominate attention at init.
+        self.queries = nn.Parameter(torch.zeros(3, width))
+        nn.init.normal_(self.queries, std=0.02)
+
+        # Per-modality scalar projection from the expert output at the scale token.
+        # One Linear each so no cross-modality leakage at the read-out.
+        self.proj_state = nn.Linear(width, 1)
+        self.proj_vision = nn.Linear(width, 1)
+        self.proj_prompt = nn.Linear(width, 1)
+        for layer in (self.proj_state, self.proj_vision, self.proj_prompt):
+            nn.init.zeros_(layer.weight)
+            nn.init.constant_(layer.bias, math.log(math.e - 1))  # softplus(bias) = 1.0
+
+    def queries_for_batch(self, bsize: int, dtype: torch.dtype, device: torch.device) -> Tensor:
+        """Return [B, 3, width] query embeddings ready to append to suffix."""
+        return self.queries.to(dtype=dtype, device=device).unsqueeze(0).expand(bsize, -1, -1)
+
+    def scales_from_hidden(self, hidden: Tensor) -> Tensor:
+        """Given [B, 3, width] expert output at the 3 scale positions, return [B, 3] positive scales.
+
+        Order: (state, vision, prompt).
+        """
+        h = hidden.to(dtype=torch.float32)
+        s_state = F.softplus(self.proj_state(h[:, 0]).squeeze(-1))
+        s_vision = F.softplus(self.proj_vision(h[:, 1]).squeeze(-1))
+        s_prompt = F.softplus(self.proj_prompt(h[:, 2]).squeeze(-1))
+        return torch.stack([s_state, s_vision, s_prompt], dim=-1)
+
+
+def _extend_att_mask_for_scale_tokens(
+    base_att_2d: Tensor,
+    prefix_len: int,
+    total_action_suffix: int,
+    n_scale: int = 3,
+) -> Tensor:
+    """Extend an attention mask by `n_scale` scale-token rows and columns.
+
+    Two shapes accepted (training vs inference):
+      - Square [B, prefix_len + total_action_suffix, same]: full-sequence self
+        attention used during training forward. Returns [B, L+n, L+n] where L =
+        prefix_len + total_action_suffix.
+      - Rectangular [B, total_action_suffix, prefix_len + total_action_suffix]:
+        suffix-queries-only mask used during inference (prefix lives in the KV
+        cache). Returns [B, total_action_suffix + n, prefix_len + total_action_suffix + n].
+
+    Scale-in-chunk rules (applied in both cases):
+      - scale rows → prefix: True
+      - scale rows → action suffix: False
+      - scale rows ↔ scale rows: True (mutual)
+      - action rows → scale cols: False
+      - (square only) prefix rows → scale cols: False
+    """
+    device = base_att_2d.device
+    L_full = prefix_len + total_action_suffix
+    B, Q, K = base_att_2d.shape
+    assert K == L_full, f"key-dim {K} != prefix_len {prefix_len} + action {total_action_suffix}"
+
+    new_K = K + n_scale
+    new_Q = Q + n_scale
+
+    out = torch.zeros((B, new_Q, new_K), dtype=torch.bool, device=device)
+    out[:, :Q, :K] = base_att_2d  # existing block preserved
+
+    # Scale query rows occupy [Q:new_Q, :].
+    #   attend to prefix (True), action (False — already zero), scales (True).
+    out[:, Q:new_Q, :prefix_len] = True
+    out[:, Q:new_Q, K:new_K] = True
+
+    # Pre-existing rows (prefix + action, or just action) → scale cols: False.
+    # Already zero-initialised.
+    return out
+
+
 class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     """Core PI05 PyTorch model."""
 
@@ -857,6 +953,17 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 head_hidden_dim=getattr(config, "cfg_scale_head_hidden_dim", 256),
             )
 
+        # Scale-in-chunk head (optional, mutually exclusive with scale_head)
+        self.scale_in_chunk = None
+        if getattr(config, "scale_in_chunk_enabled", False):
+            assert not getattr(config, "cfg_scale_head_enabled", False), (
+                "scale_in_chunk_enabled and cfg_scale_head_enabled are mutually exclusive"
+            )
+            assert getattr(config, "cfg_enabled", False), (
+                "scale_in_chunk_enabled requires cfg_enabled=True"
+            )
+            self.scale_in_chunk = CFGScaleInChunkHead(width=action_expert_config.width)
+
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
 
@@ -894,19 +1001,24 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         logging.info("Disabled gradient checkpointing for PI05Pytorch model")
 
     def _freeze_for_scale_head_training(self):
-        """Freeze all parameters except the scale head."""
+        """Freeze all parameters except the scale head(s)."""
         for param in self.parameters():
             param.requires_grad = False
+        trainable_params = 0
         if self.scale_head is not None:
             for param in self.scale_head.parameters():
                 param.requires_grad = True
-            trainable = sum(p.numel() for p in self.scale_head.parameters())
-            logging.info(f"Frozen backbone, training scale_head only ({trainable:,} params)")
+            trainable_params += sum(p.numel() for p in self.scale_head.parameters())
+        if self.scale_in_chunk is not None:
+            for param in self.scale_in_chunk.parameters():
+                param.requires_grad = True
+            trainable_params += sum(p.numel() for p in self.scale_in_chunk.parameters())
+        logging.info(f"Frozen backbone, training scale head(s) only ({trainable_params:,} params)")
 
     def train(self, mode: bool = True):
         super().train(mode)
         if getattr(self.config, "train_scale_head_only", False):
-            # Keep backbone in eval, only scale head in train
+            # Keep backbone in eval, only scale head(s) in train
             self.paligemma_with_expert.eval()
             self.action_in_proj.eval()
             self.action_out_proj.eval()
@@ -914,6 +1026,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             self.time_mlp_out.eval()
             if self.scale_head is not None:
                 self.scale_head.train(mode)
+            if self.scale_in_chunk is not None:
+                self.scale_in_chunk.train(mode)
         return self
 
     def _rtc_enabled(self):
@@ -1117,6 +1231,32 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
             att_2d_masks[:, suffix_slice, :] = suffix_queries.reshape(bsize, total_suffix, K)
 
+        # Scale-in-chunk: append 3 scale query tokens after the 8-way CFG suffix.
+        # Rules (enforced by _extend_att_mask_for_scale_tokens):
+        #   - scales see prefix (full, no branch drop) and other scales (mutual);
+        #   - scales cannot see action suffix tokens;
+        #   - action suffix cannot see scale tokens → velocities unaffected.
+        scale_token_count = 0
+        if use_cfg and self.scale_in_chunk is not None:
+            scale_token_count = 3
+            scale_queries = self.scale_in_chunk.queries_for_batch(
+                bsize, dtype=suffix_embs.dtype, device=suffix_embs.device
+            )  # [B, 3, width]
+            suffix_embs = torch.cat([suffix_embs, scale_queries], dim=1)
+            att_2d_masks = _extend_att_mask_for_scale_tokens(
+                att_2d_masks, prefix_len=prefix_len, total_action_suffix=total_suffix,
+                n_scale=scale_token_count,
+            )
+            # Extend pad_masks so position_ids continue for scale positions.
+            extra_pad = torch.ones(
+                bsize, scale_token_count,
+                dtype=pad_masks.dtype, device=pad_masks.device,
+            )
+            pad_masks = torch.cat([pad_masks, extra_pad], dim=1)
+            # Extend att_masks (1-D) just to keep shapes aligned — not used post
+            # make_att_2d_masks call since att_2d_masks already final.
+            # (No-op: make_att_2d_masks has already run above.)
+
         if getattr(self.config, "debug_save_attn_mask", False):
             self._debug_attn_2d_masks = att_2d_masks.detach().cpu()
             self._debug_prefix_len = prefix_len
@@ -1152,8 +1292,55 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         if use_cfg:
             B = suffix_out.shape[0]
-            suffix_out_4 = suffix_out.reshape(B, n_blocks, chunk_size, -1)
+            total_suffix_tokens = suffix_out.shape[1]
+            # If scale-in-chunk appended 3 extra suffix tokens, split them off
+            # BEFORE reshaping action portion into [B, n_blocks, chunk_size, ...].
+            scale_hidden = None
+            if scale_token_count > 0:
+                scale_hidden = suffix_out[:, -scale_token_count:]  # [B, 3, width]
+                action_suffix_out = suffix_out[:, : total_suffix_tokens - scale_token_count]
+            else:
+                action_suffix_out = suffix_out
+            suffix_out_4 = action_suffix_out.reshape(B, n_blocks, chunk_size, -1)
             v_all = self._apply_checkpoint(action_out_proj_func, suffix_out_4)
+
+            # Scale-in-chunk composition branch.
+            if self.scale_in_chunk is not None:
+                scales = self.scale_in_chunk.scales_from_hidden(scale_hidden)  # [B, 3]
+                phi = _shapley_phi(v_all)
+                v_o = v_all[:, 7]
+                s = scales[:, :, None, None]
+                v_combined = v_o + (s * phi).sum(dim=1)
+
+                # Monitoring / stats (detached, truncated to real action dim).
+                with torch.no_grad():
+                    act_dim = self.config.output_features[ACTION].shape[0]
+                    u_trunc = u_t[..., :act_dim]
+                    v_trunc = v_all[..., :act_dim]
+                    u_exp = u_trunc.unsqueeze(1).expand(-1, n_blocks, -1, -1)
+                    self._last_baseline_loss = F.mse_loss(u_exp, v_trunc)
+                    phi_trunc = phi[..., :act_dim]
+                    self._last_branch_diffs = torch.stack([
+                        phi_trunc[:, 0].pow(2).mean().sqrt(),
+                        phi_trunc[:, 1].pow(2).mean().sqrt(),
+                        phi_trunc[:, 2].pow(2).mean().sqrt(),
+                    ])
+                self._last_scales = scales.detach()
+                self._last_time = time.detach()
+
+                composition_loss = F.mse_loss(u_t, v_combined, reduction="none")
+
+                # Variant B1: add per-branch denoising loss term.
+                per_branch_w = float(getattr(
+                    self.config, "scale_in_chunk_per_branch_loss_weight", 0.0
+                ))
+                if per_branch_w > 0:
+                    u_t_expanded = u_t.unsqueeze(1).expand(-1, n_blocks, -1, -1)
+                    per_branch_mse = F.mse_loss(
+                        u_t_expanded, v_all, reduction="none"
+                    ).mean(dim=1)  # avg over 8 branches → [B, chunk, action_dim]
+                    return composition_loss + per_branch_w * per_branch_mse
+                return composition_loss
 
             if self.scale_head is not None:
                 # Learned scale head + Shapley composition.
@@ -1243,7 +1430,17 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             use_cache=True,
         )
 
-        dt = -1.0 / num_steps
+        # Build per-step τ schedule. Length N+1 so τ[k] is the time at step k
+        # and τ[k+1] is the time after the Euler update; dt_k = τ[k+1] - τ[k].
+        # "uniform" reproduces the original `dt = -1/N` behaviour exactly.
+        schedule_name = getattr(self.config, "inference_schedule", "uniform")
+        if schedule_name == "uniform":
+            tau_grid = 1.0 - torch.arange(num_steps + 1, dtype=torch.float32, device=device) / num_steps
+        elif schedule_name == "power2_front_loaded":
+            k = torch.arange(num_steps + 1, dtype=torch.float32, device=device)
+            tau_grid = 1.0 - (k / num_steps) ** 2
+        else:
+            raise ValueError(f"Unknown inference_schedule='{schedule_name}'")
 
         use_cfg = getattr(self.config, "cfg_enabled_inference", False)
         cfg_info = None
@@ -1271,7 +1468,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         x_t = noise
         for step in range(num_steps):
-            time = 1.0 + step * dt
+            time = float(tau_grid[step].item())
+            dt = float(tau_grid[step + 1].item() - tau_grid[step].item())
             time_tensor = torch.tensor(time, dtype=torch.float32, device=device).expand(bsize)
 
             def denoise_step_partial_call(input_x_t, current_timestep=time_tensor):
@@ -1370,6 +1568,26 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                                   j * chunk_size:(j + 1) * chunk_size] = False
 
         full_att_2d = torch.cat([prefix_pad_2d, suffix_att_2d], dim=2)
+
+        # Scale-in-chunk: append 3 scale query tokens + extend masks/positions.
+        scale_token_count = 0
+        if self.scale_in_chunk is not None:
+            scale_token_count = 3
+            scale_queries = self.scale_in_chunk.queries_for_batch(
+                batch_size, dtype=suffix_embs_cfg.dtype, device=suffix_embs_cfg.device
+            )
+            suffix_embs_cfg = torch.cat([suffix_embs_cfg, scale_queries], dim=1)
+            # Extend suffix_pad_masks_cfg for position_ids calculation.
+            extra_pad = torch.ones(
+                batch_size, scale_token_count,
+                dtype=suffix_pad_masks_cfg.dtype, device=suffix_pad_masks_cfg.device,
+            )
+            suffix_pad_masks_cfg = torch.cat([suffix_pad_masks_cfg, extra_pad], dim=1)
+            full_att_2d = _extend_att_mask_for_scale_tokens(
+                full_att_2d, prefix_len=prefix_len,
+                total_action_suffix=total_suffix, n_scale=scale_token_count,
+            )
+
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks_cfg, dim=1) - 1
 
@@ -1393,7 +1611,14 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         )
 
         suffix_out = outputs_embeds[1].to(dtype=torch.float32)
-        suffix_out_blocks = suffix_out.reshape(batch_size, n_blocks, chunk_size, -1)
+        # Split off scale tokens before reshaping action portion.
+        scale_hidden = None
+        if scale_token_count > 0:
+            scale_hidden = suffix_out[:, -scale_token_count:]
+            action_suffix_out = suffix_out[:, : suffix_out.shape[1] - scale_token_count]
+        else:
+            action_suffix_out = suffix_out
+        suffix_out_blocks = action_suffix_out.reshape(batch_size, n_blocks, chunk_size, -1)
         v_all = self.action_out_proj(suffix_out_blocks)  # [B, n_blocks, chunk_size, action_dim]
 
         # Shapley composition: v = v_o + s_state·φ_state + s_vision·φ_vision + s_prompt·φ_prompt.
@@ -1401,7 +1626,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         phi = _shapley_phi(v_all)  # [B, 3, chunk, action_dim]
         v_o = v_all[:, 7]
 
-        if self.scale_head is not None:
+        if self.scale_in_chunk is not None:
+            scales = self.scale_in_chunk.scales_from_hidden(scale_hidden)  # [B, 3]
+        elif self.scale_head is not None:
             # Head input from branch velocities (modality-separated by attention mask).
             branch_feats = _build_branch_feats(v_all)
             scales = self.scale_head(branch_feats, adarms_cond.to(dtype=torch.float32))  # [B, 3]
@@ -1490,10 +1717,13 @@ class PI05Policy(PreTrainedPolicy):
         if not any(p.is_meta for p in self.model.parameters()):
             self.model.to(config.device)
 
-        # Freeze backbone when training only the scale head
+        # Freeze backbone when training only the scale head(s)
         if getattr(config, "train_scale_head_only", False):
-            if self.model.scale_head is None:
-                raise ValueError("train_scale_head_only=True requires cfg_scale_head_enabled=True")
+            if self.model.scale_head is None and self.model.scale_in_chunk is None:
+                raise ValueError(
+                    "train_scale_head_only=True requires cfg_scale_head_enabled=True "
+                    "or scale_in_chunk_enabled=True"
+                )
             self.model._freeze_for_scale_head_training()
 
         self.reset()
@@ -1648,6 +1878,17 @@ class PI05Policy(PreTrainedPolicy):
                     # Remove head keys from missing_keys for the report below
                     missing_keys = non_head_missing
 
+            # Same treatment for scale_in_chunk: if enabled but checkpoint predates it,
+            # re-init with proper weights so identity-output (scales ≈ 1.0) is preserved.
+            if getattr(config, "scale_in_chunk_enabled", False) and missing_keys:
+                sic_missing = [k for k in missing_keys if "scale_in_chunk" in k]
+                non_sic_missing = [k for k in missing_keys if "scale_in_chunk" not in k]
+                if sic_missing:
+                    expert_width = get_gemma_config(config.action_expert_variant).width
+                    model.model.scale_in_chunk = CFGScaleInChunkHead(width=expert_width).to(device)
+                    print(f"Initialized scale_in_chunk from scratch ({len(sic_missing)} keys)")
+                    missing_keys = non_sic_missing
+
             if missing_keys:
                 print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
                 if len(missing_keys) <= 5:
@@ -1731,8 +1972,11 @@ class PI05Policy(PreTrainedPolicy):
         return fixed_state_dict
 
     def get_optim_params(self):
-        if getattr(self.config, "train_scale_head_only", False) and self.model.scale_head is not None:
-            return self.model.scale_head.parameters()
+        if getattr(self.config, "train_scale_head_only", False):
+            if self.model.scale_head is not None:
+                return self.model.scale_head.parameters()
+            if self.model.scale_in_chunk is not None:
+                return self.model.scale_in_chunk.parameters()
         return self.parameters()
 
     def reset(self):
@@ -1890,8 +2134,13 @@ class PI05Policy(PreTrainedPolicy):
             "loss_per_dim": losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
         }
 
-        # Scale head monitoring (compact): 3 mean scales + 3 t-slopes + 1 baseline + 3 branch diffs
-        if self.model.scale_head is not None and hasattr(self.model, "_last_scales"):
+        # Scale head monitoring (compact): 3 mean scales + 3 t-slopes + 1 baseline + 3 branch diffs.
+        # Both scale_head and scale_in_chunk populate _last_scales / _last_time / _last_branch_diffs
+        # / _last_baseline_loss the same way, so one block handles both.
+        _has_scale_logger = (
+            self.model.scale_head is not None or self.model.scale_in_chunk is not None
+        )
+        if _has_scale_logger and hasattr(self.model, "_last_scales"):
             scales = self.model._last_scales  # [B, 3]
             t = self.model._last_time  # [B]
             loss_dict["scales/state_mean"] = scales[:, 0].mean().item()

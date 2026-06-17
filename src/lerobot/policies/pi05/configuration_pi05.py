@@ -43,6 +43,10 @@ class PI05Config(PreTrainedConfig):
 
     # Flow matching parameters: see openpi `PI0Pytorch`
     num_inference_steps: int = 10
+    # Inference Euler-step schedule. Default uniform spacing in τ ∈ [0, 1].
+    # "power2_front_loaded": τ_k = 1 - (k/N)², spends more steps near τ=1
+    # where the per-branch loss probe found the model is most miscalibrated.
+    inference_schedule: str = "uniform"
     time_sampling_beta_alpha: float = 1.5
     time_sampling_beta_beta: float = 1.0
     time_sampling_scale: float = 0.999
@@ -94,6 +98,21 @@ class PI05Config(PreTrainedConfig):
     cfg_scale_head_hidden_dim: int = 256  # Hidden dimension of the scale head MLP
     train_scale_head_only: bool = False  # Freeze entire model, train only the scale head
 
+    # Scale-in-chunk: predict (s_state, s_vision, s_prompt) as extra suffix tokens
+    # that attend to prefix only. The action branches cannot attend to the scale
+    # tokens (velocities unaffected by scales at computation time); scales are
+    # applied post-hoc via Shapley composition.
+    #
+    # Two training modes:
+    #   - scale_in_chunk_per_branch_loss_weight = 0.0 → variant A (retrofit).
+    #     Only the composition MSE drives training; use with train_scale_head_only
+    #     + frozen 8-way CFG base checkpoint.
+    #   - scale_in_chunk_per_branch_loss_weight > 0.0 → variant B1 (co-train).
+    #     Loss = per_branch_loss_weight · mean_per_branch_mse + composition_mse.
+    #     Use starting from a non-CFG PI0.5 checkpoint, everything trains.
+    scale_in_chunk_enabled: bool = False
+    scale_in_chunk_per_branch_loss_weight: float = 0.0
+
     # Optimizer settings: see openpi `AdamW`
     optimizer_lr: float = 2.5e-5  # see openpi `CosineDecaySchedule: peak_lr`
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
@@ -131,8 +150,20 @@ class PI05Config(PreTrainedConfig):
         if self.cfg_scale_head_enabled and not self.cfg_enabled:
             raise ValueError("cfg_scale_head_enabled requires cfg_enabled=True")
 
-        if self.train_scale_head_only and not self.cfg_scale_head_enabled:
-            raise ValueError("train_scale_head_only requires cfg_scale_head_enabled=True")
+        if self.train_scale_head_only and not (
+            self.cfg_scale_head_enabled or self.scale_in_chunk_enabled
+        ):
+            raise ValueError(
+                "train_scale_head_only requires cfg_scale_head_enabled=True "
+                "or scale_in_chunk_enabled=True"
+            )
+
+        if self.scale_in_chunk_enabled and not self.cfg_enabled:
+            raise ValueError("scale_in_chunk_enabled requires cfg_enabled=True")
+        if self.scale_in_chunk_enabled and self.cfg_scale_head_enabled:
+            raise ValueError(
+                "scale_in_chunk_enabled and cfg_scale_head_enabled are mutually exclusive"
+            )
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""
